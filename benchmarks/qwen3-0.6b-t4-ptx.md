@@ -1,4 +1,6 @@
-# Benchmarks
+# Qwen3-0.6B T4 PTX — benchmarks
+
+Variant: [`variants/qwen3-0.6b-t4-ptx`](../variants/qwen3-0.6b-t4-ptx/README.md).
 
 ## Hardware
 
@@ -9,6 +11,7 @@
 ## Commands
 
 ```sh
+cd variants/qwen3-0.6b-t4-ptx
 python3 test_t4ptx.py
 python3 t4_qwen06.py --prompt "The history of the computer is a story of" --max-new 128
 python3 bench_prefill.py

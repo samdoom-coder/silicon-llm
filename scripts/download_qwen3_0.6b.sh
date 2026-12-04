@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-MODEL_DIR="${1:-models/qwen3-0.6b-bf16}"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+MODEL_DIR="${1:-$ROOT/models/qwen3-0.6b-bf16}"
 mkdir -p "$MODEL_DIR"
 
 python3 - "$MODEL_DIR" <<'PY'

@@ -1,41 +1,36 @@
-PYTHON ?= python3
-MODEL_DIR ?= models/qwen3-0.6b-bf16
-CACHE_DIR ?= models/qwen3-0.6b-q8-t4
+QWEN3 := variants/qwen3-0.6b-t4-ptx
 PROMPT ?= The history of the computer is a story of
 MAX_NEW ?= 128
 
-export QWEN06_MODEL_DIR := $(MODEL_DIR)
-export QWEN06_CACHE_DIR := $(CACHE_DIR)
-
-.PHONY: help test cubin run bench validate download clean
+.PHONY: help qwen3-t4-test qwen3-t4-run qwen3-t4-bench qwen3-t4-validate qwen3-t4-cubin download-qwen3 clean
 
 help:
-	@echo "qwen3-t4-ptx"
-	@echo "  make download   - download Qwen/Qwen3-0.6B into $(MODEL_DIR)"
-	@echo "  make test       - run PTX kernel unit tests (needs the GPU)"
-	@echo "  make run        - generate with PROMPT=\"...\" MAX_NEW=128"
-	@echo "  make bench      - batched prefill vs token loop"
-	@echo "  make validate   - compare logits with HF"
-	@echo "  make cubin      - rebuild qwen06_sm75.cubin (needs ptxas)"
-	@echo "  make clean      - remove generated files"
+	@echo "silicon-llm"
+	@echo "  make qwen3-t4-test       - kernel unit tests (needs GPU)"
+	@echo "  make qwen3-t4-run        - generate with PROMPT=\"...\" MAX_NEW=128"
+	@echo "  make qwen3-t4-bench      - batched prefill vs token loop"
+	@echo "  make qwen3-t4-validate   - compare logits with HF"
+	@echo "  make qwen3-t4-cubin      - rebuild qwen06_sm75.cubin"
+	@echo "  make download-qwen3      - download Qwen/Qwen3-0.6B"
+	@echo "  make clean               - remove generated files"
 
-test:
-	$(PYTHON) test_t4ptx.py
+qwen3-t4-test:
+	$(MAKE) -C $(QWEN3) test
 
-cubin:
-	./build_cubin.sh
+qwen3-t4-run:
+	$(MAKE) -C $(QWEN3) run PROMPT="$(PROMPT)" MAX_NEW=$(MAX_NEW)
 
-run:
-	$(PYTHON) t4_qwen06.py --prompt "$(PROMPT)" --max-new $(MAX_NEW)
+qwen3-t4-bench:
+	$(MAKE) -C $(QWEN3) bench
 
-bench:
-	$(PYTHON) bench_prefill.py
+qwen3-t4-validate:
+	$(MAKE) -C $(QWEN3) validate
 
-validate:
-	$(PYTHON) t4_qwen06.py --prompt "The capital of France is" --max-new 1 --validate
+qwen3-t4-cubin:
+	$(MAKE) -C $(QWEN3) cubin
 
-download:
-	./scripts/download_model.sh "$(MODEL_DIR)"
+download-qwen3:
+	./scripts/download_qwen3_0.6b.sh
 
 clean:
-	rm -rf __pycache__ qwen06.ptx
+	rm -rf __pycache__ $(QWEN3)/__pycache__ $(QWEN3)/qwen06.ptx

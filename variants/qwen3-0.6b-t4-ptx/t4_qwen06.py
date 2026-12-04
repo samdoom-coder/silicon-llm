@@ -19,11 +19,11 @@ from tokenizers import Tokenizer
 
 from t4ptx import GPU
 
-ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
 MODEL_DIR = Path(os.environ.get(
-    "QWEN06_MODEL_DIR", str(ROOT / "models/qwen3-0.6b-bf16")))
+    "QWEN06_MODEL_DIR", str(REPO_ROOT / "models/qwen3-0.6b-bf16")))
 CACHE_DIR = Path(os.environ.get(
-    "QWEN06_CACHE_DIR", str(ROOT / "models/qwen3-0.6b-q8-t4")))
+    "QWEN06_CACHE_DIR", str(REPO_ROOT / "models/qwen3-0.6b-q8-t4")))
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 BATCH = 16
