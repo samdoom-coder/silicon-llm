@@ -1,0 +1,31 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install CPU-only test dependency
+        run: pip install numpy
+      - name: Compile Python sources
+        run: python -m py_compile t4ptx.py t4_qwen06.py test_t4ptx.py bench_prefill.py validate_qwen06.py
+      - name: PTX inventory
+        run: |
+          python - <<'PY'
+          import t4ptx
+          kernels = [
+              "q8gemv", "q8gemm8", "q8gemm16", "rmsnorm", "rmsnorm_heads",
+              "embed_q8", "addf", "silu_mul", "copy2", "copy2b",
+              "rope", "ropeb", "attn", "attnb", "argmax",
+          ]
+          missing = [k for k in kernels if f".visible .entry {k}(" not in t4ptx.PTX_SRC]
+          assert not missing, f"missing PTX entries: {missing}"
+          print(f"PTX entries OK: {len(kernels)}")
+          PY
