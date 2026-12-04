@@ -84,3 +84,47 @@ jobs:
           assert not missing, f"missing PTX entries: {missing}"
           print(f"Qwen3-4B PTX entries OK: {len(kernels)}")
           PY
+
+  qwen17-syntax:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: variants/qwen3-1.7b-t4-ptx
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install numpy
+      - run: python -m py_compile qwen17_ptx.py qwen17_model.py test_qwen17_ptx.py run_qwen17.py
+      - name: PTX inventory
+        run: |
+          python - <<'PY'
+          import qwen17_ptx
+          ks = ["add_loop", "add_rmsnorm"]
+          miss = [k for k in ks if f".visible .entry {k}(" not in qwen17_ptx.PTX17]
+          assert not miss, miss
+          print("Qwen3-1.7B PTX entries OK")
+          PY
+
+  qwen38-syntax:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: variants/qwen3-8b-gguf-t4-ptx
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install numpy
+      - run: python -m py_compile qwen34_ptx.py qwen38_model.py gguf_loader.py test_qwen38_ptx.py run_qwen38.py
+      - name: PTX inventory
+        run: |
+          python - <<'PY'
+          import qwen34_ptx
+          ks = ["attn32", "add_loop"]
+          miss = [k for k in ks if f".visible .entry {k}(" not in qwen34_ptx.PTX34]
+          assert not miss, miss
+          print("Qwen3-8B PTX entries OK")
+          PY
