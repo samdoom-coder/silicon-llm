@@ -28,6 +28,22 @@ More variants (other NVIDIA generations, other models) are planned.
 See [`docs/ADDING_A_VARIANT.md`](docs/ADDING_A_VARIANT.md) if you want to add
 one.
 
+## Results
+
+Single Tesla T4 (SM75), Q8_0, greedy decode. Decode/prefill are tokens/sec.
+
+| Variant | Decode | Prefill | Accuracy |
+|---|---:|---:|---|
+| Qwen3-0.6B | 153.8 | 573.7 | HF cosine 0.999877, 64/64 greedy |
+| **Qwen3-1.7B** | **94.2** | **106.6** | **HF cosine 0.999671, top-5 identical** |
+| Qwen3-4B-Instruct-2507 | 44.8 | 47.8 | HF cosine 0.999969 |
+| Qwen3-8B Q8_0 GGUF | 25.8 | 27.5 | output sanity (HF BF16 doesn't fit T4) |
+| Qwen3.5-4B text-only | 41.5 | 41.6 | HF cosine 0.999931 |
+
+The 1.7B is the current sweet spot on a single T4: **~94 tok/s, 2.4 GB VRAM**.
+Its decode was improved from 87.7 to 94.2 tok/s with a fused residual-add +
+RMSNorm kernel, with no accuracy change.
+
 ## Quick start — Qwen3-0.6B on T4
 
 Requirements: Linux, an NVIDIA T4 (SM75), the NVIDIA driver, Python 3.10+.
