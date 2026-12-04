@@ -1,11 +1,14 @@
 QWEN3 := variants/qwen3-0.6b-t4-ptx
+QWEN34 := variants/qwen3-4b-instruct-t4-ptx
 QWEN35 := variants/qwen3.5-4b-t4-ptx
+MODEL34_DIR ?= $(CURDIR)/models/qwen3-4b-instruct-2507
+CACHE34_DIR ?= $(CURDIR)/models/qwen3-4b-q8-t4
 MODEL35_DIR ?= $(CURDIR)/models/qwen3.5-4b
 CACHE35_DIR ?= $(CURDIR)/models/qwen3.5-4b-q8-t4
 PROMPT ?= The history of the computer is a story of
 MAX_NEW ?= 128
 
-.PHONY: help qwen3-t4-test qwen3-t4-run qwen3-t4-bench qwen3-t4-validate qwen3-t4-cubin qwen35-test qwen35-run qwen35-cubin download-qwen35 clean
+.PHONY: help qwen3-t4-test qwen3-t4-run qwen3-t4-bench qwen3-t4-validate qwen3-t4-cubin qwen34-test qwen34-run qwen34-cubin download-qwen34 qwen35-test qwen35-run qwen35-cubin download-qwen35 clean
 
 help:
 	@echo "silicon-llm"
@@ -14,6 +17,10 @@ help:
 	@echo "  make qwen3-t4-bench      - batched prefill vs token loop"
 	@echo "  make qwen3-t4-validate   - compare logits with HF"
 	@echo "  make qwen3-t4-cubin      - rebuild qwen06_sm75.cubin"
+	@echo "  make qwen34-test         - Qwen3-4B PTX kernel tests"
+	@echo "  make qwen34-run          - Qwen3-4B instruct chat"
+	@echo "  make qwen34-cubin        - rebuild qwen34_sm75.cubin"
+	@echo "  make download-qwen34     - download Qwen/Qwen3-4B-Instruct-2507"
 	@echo "  make qwen35-test         - Qwen3.5-4B PTX kernel tests"
 	@echo "  make qwen35-run          - Qwen3.5-4B text-only generation"
 	@echo "  make qwen35-cubin        - rebuild qwen35_sm75.cubin"
@@ -36,6 +43,19 @@ qwen3-t4-validate:
 qwen3-t4-cubin:
 	$(MAKE) -C $(QWEN3) cubin
 
+qwen34-test:
+	cd $(QWEN34) && python3 test_qwen34_ptx.py
+
+qwen34-run:
+	cd $(QWEN34) && QWEN34_MODEL_DIR="$(MODEL34_DIR)" QWEN34_CACHE_DIR="$(CACHE34_DIR)" \
+		python3 run_qwen34.py --prompt "$(PROMPT)" --max-new $(MAX_NEW)
+
+qwen34-cubin:
+	cd $(QWEN34) && ./build_cubin.sh
+
+download-qwen34:
+	$(QWEN34)/scripts/download_model.sh "$(MODEL34_DIR)"
+
 qwen35-test:
 	cd $(QWEN35) && python3 test_qwen35_ptx.py
 
@@ -54,4 +74,5 @@ download-qwen3:
 
 clean:
 	rm -rf __pycache__ $(QWEN3)/__pycache__ $(QWEN3)/qwen06.ptx
+	rm -rf $(QWEN34)/__pycache__ $(QWEN34)/qwen34.ptx
 	rm -rf $(QWEN35)/__pycache__ $(QWEN35)/qwen35.ptx
