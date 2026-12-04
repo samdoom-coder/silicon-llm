@@ -7,3 +7,4 @@ qwen06.ptx
 *.log
 .pytest_cache/
 .DS_Store
+qwen35.ptx

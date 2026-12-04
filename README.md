@@ -1,7 +1,7 @@
 # silicon-llm
 
 ![GPU](https://img.shields.io/badge/GPU-Tesla%20T4%20SM75-76b900)
-![CPU](https://img.shields.io/badge/CPU-planned-lightgrey)
+![Models](https://img.shields.io/badge/models-Qwen3--0.6B%20%7C%20Qwen3.5--4B-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
 **Hand-written kernels for LLM inference, from AVX2 to SM75 PTX.**
@@ -10,14 +10,15 @@
 stay close to the hardware: hand-written PTX/SASS on the GPU side, hand-written
 NASM/AVX on the CPU side, with small hosts that own the launch loop.
 
-The first variant is **Qwen3-0.6B on a Tesla T4**, with every GPU kernel written
-in PTX and compiled to SM75 SASS.
+Two working variants: **Qwen3-0.6B** and **Qwen3.5-4B (text-only)**, both on a
+Tesla T4 with hand-written PTX compiled to SM75 SASS.
 
 ## Variants
 
 | Variant | Model | Backend | Status | Result |
 |---|---|---|---|---|
 | [`qwen3-0.6b-t4-ptx`](variants/qwen3-0.6b-t4-ptx/) | Qwen3-0.6B | Tesla T4, PTX → SM75 SASS | **working** | 153.8 tok/s decode, 573.7 tok/s prefill |
+| [`qwen3.5-4b-t4-ptx`](variants/qwen3.5-4b-t4-ptx/) | Qwen3.5-4B (text) | Tesla T4, PTX → SM75 SASS | **working** | 41.5 tok/s decode, 5.0 GB |
 
 More variants (other NVIDIA generations, other models) are planned.
 See [`docs/ADDING_A_VARIANT.md`](docs/ADDING_A_VARIANT.md) if you want to add
@@ -61,12 +62,31 @@ T4PTX_CUBIN=qwen06_sm75.cubin python3 t4_qwen06.py \
   --prompt "The history of the computer is a story of" --max-new 64
 ```
 
+## Quick start — Qwen3.5-4B text-only on T4
+
+Qwen3.5-4B is a hybrid linear-attention + full-attention model. This variant
+loads only the text decoder; vision and MTP are ignored.
+
+```bash
+cd silicon-llm
+pip install -r variants/qwen3.5-4b-t4-ptx/requirements.txt
+./variants/qwen3.5-4b-t4-ptx/scripts/download_model.sh   # ~8.7 GB
+
+cd variants/qwen3.5-4b-t4-ptx
+python3 run_qwen35.py   --prompt "The history of the computer is a story of"   --max-new 32
+```
+
+The first run builds a ~6 GB Q8 text cache and loads ~5 GB onto the GPU.
+Later runs load in 3–4 s. See
+[`variants/qwen3.5-4b-t4-ptx/README.md`](variants/qwen3.5-4b-t4-ptx/README.md).
+
 ## Repository layout
 
 ```
 silicon-llm/
 ├── variants/
-│   └── qwen3-0.6b-t4-ptx/     # first variant: T4, PTX kernels, Q8_0
+│   ├── qwen3-0.6b-t4-ptx/     # dense Qwen3-0.6B, standard attention
+│   └── qwen3.5-4b-t4-ptx/     # Qwen3.5-4B text, hybrid DeltaNet + attention
 ├── benchmarks/                # per-variant benchmark notes
 ├── docs/                      # repo-wide contributor docs
 ├── scripts/                   # model download helpers

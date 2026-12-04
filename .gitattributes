@@ -1,2 +1,3 @@
 qwen06_sm75.cubin binary
 *.ptx linguist-language=PTX
+qwen35_sm75.cubin binary

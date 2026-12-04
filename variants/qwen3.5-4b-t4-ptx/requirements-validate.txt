@@ -1,0 +1,4 @@
+-r requirements.txt
+transformers @ git+https://github.com/huggingface/transformers.git
+torchvision
+Pillow
