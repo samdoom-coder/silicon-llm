@@ -4,6 +4,7 @@ QWEN34 := variants/qwen3-4b-instruct-t4-ptx
 QWEN38 := variants/qwen3-8b-gguf-t4-ptx
 QWEN35 := variants/qwen3.5-4b-t4-ptx
 SMOL := variants/smollm3-3b-t4-ptx
+MISTRAL := variants/mistral-7b-t4-ptx
 MODEL17_DIR ?= $(CURDIR)/models/qwen3-1.7b
 CACHE17_DIR ?= $(CURDIR)/models/qwen3-1.7b-q8-t4
 MODEL34_DIR ?= $(CURDIR)/models/qwen3-4b-instruct-2507
@@ -14,10 +15,12 @@ MODEL35_DIR ?= $(CURDIR)/models/qwen3.5-4b
 CACHE35_DIR ?= $(CURDIR)/models/qwen3.5-4b-q8-t4
 MODEL_SMOL_DIR ?= $(CURDIR)/models/smollm3-3b
 CACHE_SMOL_DIR ?= $(CURDIR)/models/smollm3-3b-q8-t4
+MODEL_MISTRAL_DIR ?= $(CURDIR)/models/mistral-7b-instruct-v0.3
+CACHE_MISTRAL_DIR ?= $(CURDIR)/models/mistral-7b-q8-t4
 PROMPT ?= The history of the computer is a story of
 MAX_NEW ?= 128
 
-.PHONY: help qwen3-t4-test qwen3-t4-run qwen3-t4-bench qwen3-t4-validate qwen3-t4-cubin qwen17-test qwen17-run qwen17-cubin download-qwen17 qwen34-test qwen34-run qwen34-cubin download-qwen34 qwen38-test qwen38-run qwen38-cubin download-qwen38 qwen35-test qwen35-run qwen35-cubin download-qwen35 smollm3-test smollm3-run smollm3-cubin download-smollm3 clean
+.PHONY: help qwen3-t4-test qwen3-t4-run qwen3-t4-bench qwen3-t4-validate qwen3-t4-cubin qwen17-test qwen17-run qwen17-cubin download-qwen17 qwen34-test qwen34-run qwen34-cubin download-qwen34 qwen38-test qwen38-run qwen38-cubin download-qwen38 qwen35-test qwen35-run qwen35-cubin download-qwen35 smollm3-test smollm3-run smollm3-cubin download-smollm3 mistral-test mistral-run mistral-cubin download-mistral clean
 
 help:
 	@echo "silicon-llm"
@@ -46,6 +49,10 @@ help:
 	@echo "  make smollm3-run         - SmolLM3-3B generation"
 	@echo "  make smollm3-cubin       - rebuild smollm3_sm75.cubin"
 	@echo "  make download-smollm3    - download HuggingFaceTB/SmolLM3-3B"
+	@echo "  make mistral-test        - Mistral-7B PTX kernel tests"
+	@echo "  make mistral-run         - Mistral-7B instruct chat"
+	@echo "  make mistral-cubin       - rebuild mistral_sm75.cubin"
+	@echo "  make download-mistral    - download mistralai/Mistral-7B-Instruct-v0.3"
 	@echo "  make download-qwen3      - download Qwen/Qwen3-0.6B"
 	@echo "  make clean               - remove generated files"
 
@@ -129,6 +136,19 @@ smollm3-cubin:
 download-smollm3:
 	$(SMOL)/scripts/download_model.sh "$(MODEL_SMOL_DIR)"
 
+mistral-test:
+	cd $(MISTRAL) && python3 test_mistral_ptx.py
+
+mistral-run:
+	cd $(MISTRAL) && MISTRAL_MODEL_DIR="$(MODEL_MISTRAL_DIR)" MISTRAL_CACHE_DIR="$(CACHE_MISTRAL_DIR)" \
+		python3 run_mistral.py --prompt "$(PROMPT)" --max-new $(MAX_NEW)
+
+mistral-cubin:
+	cd $(MISTRAL) && ./build_cubin.sh
+
+download-mistral:
+	$(MISTRAL)/scripts/download_model.sh "$(MODEL_MISTRAL_DIR)"
+
 download-qwen3:
 	./scripts/download_qwen3_0.6b.sh
 
@@ -139,3 +159,4 @@ clean:
 	rm -rf $(QWEN38)/__pycache__ $(QWEN38)/qwen38.ptx
 	rm -rf $(QWEN35)/__pycache__ $(QWEN35)/qwen35.ptx
 	rm -rf $(SMOL)/__pycache__ $(SMOL)/smollm3.ptx
+	rm -rf $(MISTRAL)/__pycache__ $(MISTRAL)/mistral.ptx

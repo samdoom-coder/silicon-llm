@@ -1,7 +1,7 @@
 # silicon-llm
 
 ![GPU](https://img.shields.io/badge/GPU-Tesla%20T4%20SM75-76b900)
-![Models](https://img.shields.io/badge/models-Qwen3--0.6B%20%7C%201.7B%20%7C%204B%20%7C%208B%20%7C%20Qwen3.5--4B%20%7C%20SmolLM3--3B-blue)
+![Models](https://img.shields.io/badge/models-Qwen3--0.6B%20%7C%201.7B%20%7C%204B%20%7C%208B%20%7C%20Qwen3.5--4B%20%7C%20SmolLM3--3B%20%7C%20Mistral--7B-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
 **Hand-written kernels for LLM inference, from AVX2 to SM75 PTX.**
@@ -10,9 +10,9 @@
 stay close to the hardware: hand-written PTX/SASS on the GPU side, hand-written
 NASM/AVX on the CPU side, with small hosts that own the launch loop.
 
-Six working variants: **Qwen3-0.6B**, **1.7B**, **4B-Instruct**, **8B Q8_0
-GGUF**, **Qwen3.5-4B (text-only)**, and **SmolLM3-3B** — all on a Tesla T4
-with hand-written PTX compiled to SM75 SASS.
+Seven working variants: **Qwen3-0.6B**, **1.7B**, **4B-Instruct**, **8B Q8_0
+GGUF**, **Qwen3.5-4B (text-only)**, **SmolLM3-3B**, and **Mistral-7B-Instruct**
+— all on a Tesla T4 with hand-written PTX compiled to SM75 SASS.
 
 ## Variants
 
@@ -24,6 +24,7 @@ with hand-written PTX compiled to SM75 SASS.
 | [`qwen3-8b-gguf-t4-ptx`](variants/qwen3-8b-gguf-t4-ptx/) | Qwen3-8B Q8_0 GGUF | Tesla T4, PTX → SM75 SASS | **working** | 25.8 tok/s decode, 9.5 GB |
 | [`qwen3.5-4b-t4-ptx`](variants/qwen3.5-4b-t4-ptx/) | Qwen3.5-4B (text) | Tesla T4, PTX → SM75 SASS | **working** | 41.5 tok/s decode, 5.0 GB |
 | [`smollm3-3b-t4-ptx`](variants/smollm3-3b-t4-ptx/) | SmolLM3-3B | Tesla T4, PTX → SM75 SASS | **working** | 57.3 tok/s decode, 3.8 GB |
+| [`mistral-7b-t4-ptx`](variants/mistral-7b-t4-ptx/) | Mistral-7B-Instruct-v0.3 | Tesla T4, PTX → SM75 SASS | **working** | 27.9 tok/s decode, 8.6 GB |
 
 More variants (other NVIDIA generations, other models) are planned.
 See [`docs/ADDING_A_VARIANT.md`](docs/ADDING_A_VARIANT.md) if you want to add
@@ -41,6 +42,7 @@ Single Tesla T4 (SM75), Q8_0, greedy decode. Decode/prefill are tokens/sec.
 | Qwen3-8B Q8_0 GGUF | 25.8 | 27.5 | output sanity (HF BF16 doesn't fit T4) |
 | Qwen3.5-4B text-only | 41.5 | 41.6 | HF cosine 0.999931 |
 | SmolLM3-3B | 57.3 | 111.3 | HF cosine 0.999819, top-5 identical |
+| Mistral-7B-Instruct-v0.3 | 27.9 | 52.9 | HF cosine 0.999951, top-5 identical |
 
 The 1.7B is the current sweet spot on a single T4: **~94 tok/s, 2.4 GB VRAM**.
 Its decode was improved from 87.7 to 94.2 tok/s with a fused residual-add +
@@ -164,6 +166,23 @@ The first run builds a ~5.2 GB Q8 cache (about 84 s cold); warm loads take
 10–15 s and peak GPU memory is 3823 MiB. See
 [`variants/smollm3-3b-t4-ptx/README.md`](variants/smollm3-3b-t4-ptx/README.md).
 
+## Quick start — Mistral-7B-Instruct on T4
+
+```bash
+cd silicon-llm
+pip install -r variants/mistral-7b-t4-ptx/requirements.txt
+./variants/mistral-7b-t4-ptx/scripts/download_model.sh   # ~14.5 GB
+
+cd variants/mistral-7b-t4-ptx
+python3 run_mistral.py --prompt "What is the capital of France?" --max-new 32
+# or the web chat UI:
+python3 webui/server.py 8000
+```
+
+First run builds the Q8 cache (~217 s cold, ~13 GB on disk); warm loads
+take ~33 s and peak GPU memory is 8593 MiB. See
+[`variants/mistral-7b-t4-ptx/README.md`](variants/mistral-7b-t4-ptx/README.md).
+
 ## Repository layout
 
 ```
@@ -174,7 +193,8 @@ silicon-llm/
 │   ├── qwen3-4b-instruct-t4-ptx/  # dense Qwen3-4B instruct
 │   ├── qwen3-8b-gguf-t4-ptx/  # Qwen3-8B Q8_0 GGUF
 │   ├── qwen3.5-4b-t4-ptx/     # Qwen3.5-4B text, hybrid DeltaNet + attention
-│   └── smollm3-3b-t4-ptx/     # SmolLM3-3B, hybrid NoPE + RoPE attention
+│   ├── smollm3-3b-t4-ptx/     # SmolLM3-3B, hybrid NoPE + RoPE attention
+│   └── mistral-7b-t4-ptx/     # Mistral-7B-Instruct, 32Q/8KV GQA, untied LM head
 ├── benchmarks/                # per-variant benchmark notes
 ├── docs/                      # repo-wide contributor docs
 ├── scripts/                   # model download helpers
