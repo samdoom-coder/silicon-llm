@@ -40,7 +40,7 @@ Single Tesla T4 (SM75), Q8_0, greedy decode. Decode/prefill are tokens/sec.
 | Qwen3-4B-Instruct-2507 | 44.8 | 47.8 | HF cosine 0.999969 |
 | Qwen3-8B Q8_0 GGUF | 25.8 | 27.5 | output sanity (HF BF16 doesn't fit T4) |
 | Qwen3.5-4B text-only | 41.5 | 41.6 | HF cosine 0.999931 |
-| SmolLM3-3B | 57.3 | 58.1 | HF cosine 0.999819, top-5 identical |
+| SmolLM3-3B | 57.3 | 111.3 | HF cosine 0.999819, top-5 identical |
 
 The 1.7B is the current sweet spot on a single T4: **~94 tok/s, 2.4 GB VRAM**.
 Its decode was improved from 87.7 to 94.2 tok/s with a fused residual-add +

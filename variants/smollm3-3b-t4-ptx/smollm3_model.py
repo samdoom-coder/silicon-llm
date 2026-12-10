@@ -27,6 +27,7 @@ N_Q = 16
 N_KV = 4
 HEAD_DIM = 128
 KV_DIM = N_KV * HEAD_DIM            # 512 floats per cached K/V row
+BATCH = 16                          # tokens per batched-prefill GEMM pass
 THETA = 5_000_000.0
 EOS = 128012                        # <|im_end|>
 NO_ROPE_EVERY = 4                   # every 4th layer (index 3, 7, 11, ...) is NoPE
@@ -146,7 +147,9 @@ class Engine:
                                      [p + "mlp.gate_proj.weight",
                                       p + "mlp.up_proj.weight"])
             L.down = self._q8(p + "mlp.down_proj.weight")
-            nb = self.max_seq * KV_DIM * 4
+            # +BATCH rows of slack: padded tail-chunk tokens write past the
+            # last real position (overwritten by decode before being read).
+            nb = (self.max_seq + BATCH) * KV_DIM * 4
             L.kc = self.g.alloc(nb)
             L.vc = self.g.alloc(nb)
             if (i + 1) % 6 == 0:
@@ -164,6 +167,14 @@ class Engine:
         self.mlp = g.alloc(INTER * 4)
         self.logits = g.alloc(VOCAB * 4)
         self.arg_out = g.alloc(4)
+        # batched-prefill buffers (BATCH tokens, token-major rows)
+        self.xb = g.alloc(BATCH * HIDDEN * 4)
+        self.hb = g.alloc(BATCH * HIDDEN * 4)
+        self.qkvb = g.alloc(BATCH * (N_Q + 2 * N_KV) * HEAD_DIM * 4)
+        self.attnb = g.alloc(BATCH * N_Q * HEAD_DIM * 4)
+        self.ob = g.alloc(BATCH * HIDDEN * 4)
+        self.gub = g.alloc(BATCH * 2 * INTER * 4)
+        self.mlpb = g.alloc(BATCH * INTER * 4)
         inv = 1.0 / (THETA ** (np.arange(0, HEAD_DIM, 2) / HEAD_DIM))
         freqs = np.arange(self.max_seq)[:, None] * inv[None, :]
         self.cos = self._const(np.cos(freqs).astype(np.float32))
@@ -198,6 +209,45 @@ class Engine:
             g.add_rmsnorm(self.x, self.o, nxt, self.h, HIDDEN, EPS)
         if want_logits:
             g.gemv(self.embed[0], self.embed[1], self.h, self.logits, VOCAB, HIDDEN)
+        g.sync()
+
+    def prefill(self, ids):
+        """Batched prompt prefill: BATCH tokens per GEMM pass (weights read
+        once per chunk instead of once per token), causal per-token
+        attention over the KV cache, padded final chunk.  Fills the KV
+        cache for positions [0, len(ids)) and leaves last-token logits in
+        self.logits, exactly like stepping each token with step().
+        Assumes an empty cache (position 0), like step() callers do."""
+        g = self.g
+        scale = 1.0 / np.sqrt(HEAD_DIM)
+        nqkv = (N_Q + 2 * N_KV) * HEAD_DIM
+        for start in range(0, len(ids), BATCH):
+            chunk = ids[start:start + BATCH]
+            padded = chunk + [0] * (BATCH - len(chunk))
+            for t, tok in enumerate(padded):
+                g.embed(self.embed[0], self.embed[1], tok,
+                        ptr_off(self.xb, t * HIDDEN * 4), HIDDEN)
+            for i, L in enumerate(self.layers):
+                g.rmsnorm(self.xb, L.in_norm, self.hb, HIDDEN, EPS, BATCH)
+                g.gemm16(L.qkv[0], L.qkv[1], self.hb, self.qkvb, nqkv, HIDDEN)
+                kbase = ptr_off(self.qkvb, N_Q * HEAD_DIM * 4)
+                vbase = ptr_off(self.qkvb, (N_Q + N_KV) * HEAD_DIM * 4)
+                if use_rope(i):
+                    g.ropeb(self.qkvb, kbase, self.cos, self.sin, start,
+                            N_Q, N_KV, nqkv, BATCH)
+                g.copy2gb(kbase, vbase, L.kc, L.vc, start, nqkv, KV_DIM, BATCH)
+                g.attn_gqab(self.qkvb, L.kc, L.vc, self.attnb, start,
+                            N_Q, N_KV, scale, nqkv, BATCH)
+                g.gemm16(L.o[0], L.o[1], self.attnb, self.ob, HIDDEN, N_Q * HEAD_DIM)
+                g.add_loopb(self.xb, self.ob, HIDDEN, BATCH)
+                g.rmsnorm(self.xb, L.post_norm, self.hb, HIDDEN, EPS, BATCH)
+                g.gemm16(L.gate_up[0], L.gate_up[1], self.hb, self.gub, 2 * INTER, HIDDEN)
+                g.silu_mul(self.gub, self.mlpb, INTER, BATCH)
+                g.gemm16(L.down[0], L.down[1], self.mlpb, self.ob, HIDDEN, INTER)
+                g.add_loopb(self.xb, self.ob, HIDDEN, BATCH)
+        last = (len(ids) - 1) % BATCH
+        g.rmsnorm(ptr_off(self.xb, last * HIDDEN * 4), self.final_norm, self.h, HIDDEN, EPS)
+        g.gemv(self.embed[0], self.embed[1], self.h, self.logits, VOCAB, HIDDEN)
         g.sync()
 
     def logits_np(self):

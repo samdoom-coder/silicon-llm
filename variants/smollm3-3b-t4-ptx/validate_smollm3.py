@@ -11,6 +11,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--prompt", default="What is the capital of France?")
     ap.add_argument("--hf-device", default="cuda:0")
+    ap.add_argument("--batched", action="store_true",
+                    help="use batched GEMM prefill instead of the step loop")
     args = ap.parse_args()
 
     tok = load_tokenizer()
@@ -18,8 +20,11 @@ def main():
     print("ids", ids)
 
     eng = Engine(device=0, max_seq=2048)
-    for i, t in enumerate(ids):
-        eng.step(t, i, want_logits=(i == len(ids) - 1))
+    if args.batched:
+        eng.prefill(ids)
+    else:
+        for i, t in enumerate(ids):
+            eng.step(t, i, want_logits=(i == len(ids) - 1))
     ours = eng.logits_np()
 
     from transformers import AutoModelForCausalLM

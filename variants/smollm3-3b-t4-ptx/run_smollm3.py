@@ -25,8 +25,7 @@ def main():
 
     eng = Engine(device=args.gpu, max_seq=args.max_seq)
     t0 = time.time()
-    for i, t in enumerate(ids):
-        eng.step(t, i, want_logits=(i == len(ids) - 1))
+    eng.prefill(ids)
     pre = time.time() - t0
     print(f"prefill {len(ids)} tok in {pre:.3f}s ({len(ids)/pre:.1f} tok/s)", flush=True)
 

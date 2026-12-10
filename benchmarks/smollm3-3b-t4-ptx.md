@@ -17,26 +17,46 @@ python3 run_smollm3.py \
   --max-new 64
 ```
 
-Measured (two runs):
+Measured through `run_smollm3.py` (batched prefill; first-use clocks/JIT
+make these lower than the warm A/B numbers in the next section):
 
 ```
-prefill 22 tok in 0.371s (59.4 tok/s)
-generated 64 tok, 63 decode steps in 1.134s (55.6 tok/s)
+prefill 22 tok in 0.241s (91.3 tok/s)
+generated 64 tok, 63 decode steps in 1.204s (52.3 tok/s)
 ```
 
-```
-prefill 22 tok in 0.362s (60.8 tok/s)
-generated 64 tok, 63 decode steps in 1.162s (54.2 tok/s)
-```
-
-Short-answer chat prompt (`--max-new 32`): prefill 19 tok at 58.1 tok/s,
-decode 57.3 tok/s.
+Short-answer chat prompt (`--max-new 32`): prefill 19 tok at 81.5 tok/s,
+decode 57.0 tok/s. (Pre-batching token-loop runs measured 59–64 tok/s
+prefill and 54–57 tok/s decode on short prompts; see the A/B table.)
 
 A sustained 249-step decode run measured 47.1 tok/s — T4 clocks/power state
 move under sustained load, so treat ~47–57 tok/s as the decode range
 depending on run length and thermals.
 
 `nvidia-smi` peak during generation: **3823 MiB** on GPU 0.
+
+## Batched prefill
+
+`Engine.prefill()` processes the prompt in 16-token chunks with `q8gemm16`
+(weights read once per chunk, not once per token), per-token causal
+attention (`attn_gqab`), and a padded final chunk. Same-process A/B
+against the token-by-token `step()` loop (identical last-token logits,
+cosine 1.000000, same argmax in all three cases; HF cosine also unchanged
+at 0.999819 in batched mode):
+
+| Prompt | Step loop | Batched 16 | Speedup |
+|---|---:|---:|---:|
+| Capital chat, 19 tok | 58.2 tok/s | 111.3 tok/s | 1.91× |
+| Paragraph chat, 22 tok | 63.9 tok/s | 135.4 tok/s | 2.12× |
+| Long raw prompt, 1201 tok | 29.1 tok/s | 154.8 tok/s | 5.32× |
+
+First-use timings through `run_smollm3.py` (cold clocks/JIT) measured
+81–91 tok/s on the short prompts. Note the step loop degrades at long
+context (attention is rescanned from scratch per token), while batched
+prefill at 1201 tokens is itself attention-bound: per-token attention
+still loops serially over cached positions. HF's parallel prefill will
+pull ahead of this at long context; at short-prompt lengths the two are
+now comparable (see below).
 
 ## Traditional baseline (Hugging Face, BF16)
 
@@ -51,9 +71,10 @@ CUDA-synchronized timing):
 | HF `generate()` (paragraph) | — | 13.0 tok/s overall (64 tok, 4.940 s) |
 | HF manual KV-cache loop (paragraph) | 137.2 tok/s (22 tok) | **14.0 tok/s** (63 steps) |
 
-So decode is ~3–4× faster in the PTX engine (54–57 vs 14–17 tok/s), while
-traditional prefill is ~2× faster (124–137 vs ~60 tok/s) because HF prefills
-with one parallel batched forward and this engine prefills token-by-token.
+So decode is ~3–4× faster in the PTX engine (54–57 vs 14–17 tok/s). HF
+prefill (124–137 tok/s on these short prompts) is roughly matched by the
+engine's batched prefill (111–135 tok/s); the token-by-token prefill
+(~60 tok/s) it replaced was ~2× slower.
 
 Caveats: the comparison is not precision-only — BF16 reads ~6.2 GB of
 weights per decoded token vs ~3.5 GB for Q8_0, and decode is

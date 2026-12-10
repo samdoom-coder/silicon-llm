@@ -145,7 +145,7 @@ jobs:
         run: |
           python - <<'PY'
           import smollm3_ptx
-          ks = ["copy2g", "attn_gqa", "add_rmsnorm", "add_loop"]
+          ks = ["copy2g", "attn_gqa", "add_rmsnorm", "add_loop", "copy2gb", "attn_gqab", "add_loopb"]
           miss = [k for k in ks if f".visible .entry {k}(" not in smollm3_ptx.PTXSM]
           assert not miss, miss
           print("SmolLM3-3B PTX entries OK")

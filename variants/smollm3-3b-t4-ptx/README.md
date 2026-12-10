@@ -18,7 +18,7 @@ Single Tesla T4 (SM75, 15 GB), driver 580.82.07, Q8_0 weights.
 |---|---:|
 | Decode, short answer | **57.3 tok/s** |
 | Decode, 64-token paragraph | 54.2–55.6 tok/s (47.1 sustained over 249 steps) |
-| Prefill | ~58–62 tok/s (token-by-token; see Limitations) |
+| Prefill | **111–135 tok/s** batched (16-token GEMM chunks, short prompts); 154.8 tok/s at 1201 tokens |
 | GPU memory (peak, `nvidia-smi`) | **3823 MiB** |
 | HF logits cosine | **0.999819** |
 | HF top-5 | identical |
@@ -26,15 +26,15 @@ Single Tesla T4 (SM75, 15 GB), driver 580.82.07, Q8_0 weights.
 Example:
 
 ```
-prefill 19 tok in 0.327s (58.1 tok/s)
-generated 32 tok ... (57.3 tok/s)
+prefill 19 tok in 0.233s (81.5 tok/s)
+generated 32 tok ... (57.0 tok/s)
 OUTPUT: 'The capital of France is Paris. Paris is a city in north-central France ...'
 ```
 
 See [`../../benchmarks/smollm3-3b-t4-ptx.md`](../../benchmarks/smollm3-3b-t4-ptx.md)
-for runs, variance, the bandwidth ceiling analysis, and a traditional
-Hugging Face BF16 baseline on the same T4 (14–17 tok/s decode, but
-124–137 tok/s parallel prefill).
+for runs, variance, the bandwidth ceiling analysis, batched-prefill
+A/B numbers, and a traditional Hugging Face BF16 baseline on the same
+T4 (14–17 tok/s decode, 124–137 tok/s parallel prefill).
 
 ## Architecture
 
@@ -64,6 +64,13 @@ New in `smollm3_ptx.py`:
 | `attn_gqa` | Decode attention with runtime GQA group (`kv_head = q_head / group`), for 16Q/4KV |
 | `add_loop` | residual add for arbitrary N |
 | `add_rmsnorm` | fused residual add + RMSNorm, as in Qwen3-1.7B |
+| `copy2gb` | batched KV append for prefill chunks (runtime src/dst strides) |
+| `attn_gqab` | batched decode attention for prefill (runtime GQA group, causal per token) |
+| `add_loopb` | batched residual add over a prefill chunk (hidden 2048) |
+
+Prefill runs in 16-token chunks through `q8gemm16`/`ropeb` from the shared
+engine (weights read once per chunk), giving 1.9–5.3× prefill speedups over
+the token-by-token loop with identical logits — see the benchmark notes.
 
 RoPE is skipped per-layer in the host loop on NoPE layers; both new kernels
 are exercised at both the SmolLM3 shapes and a second shape (GQA 2, stride
@@ -112,7 +119,10 @@ T4PTX_CUBIN=smollm3_sm75.cubin python3 run_smollm3.py --max-new 16
 ## Limitations
 
 - Q8_0 is lossy; near-tied tokens can differ.
-- Prefill is token-by-token; no batched prefill yet.
+- Prefill is batched in 16-token GEMM chunks, but attention still scans
+  cached positions serially per token, so very long prompts remain
+  attention-bound (154.8 tok/s at 1201 tokens; a parallel-attention
+  prefill would go faster).
 - Greedy only; context is capped by `--max-seq` (default 2048) KV allocation.
 - The downloaded checkpoint is the base SmolLM3-3B; chat mode uses its
   shipped no-think chat format (`<think>\n\n</think>\n` generation prompt).
