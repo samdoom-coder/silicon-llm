@@ -238,6 +238,7 @@ const messagesEl = $("#messages"), wrapEl = $("#msgWrap"), heroEl = $("#hero");
 const inputEl = $("#input"), sendBtn = $("#sendBtn"), stopBtn = $("#stopBtn");
 const statusDot = $("#statusDot"), statusText = $("#statusText");
 let generating = false;
+const conversation = [];  // completed {role, content} turns, sent as context
 
 const ICON_USER = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4 5-6 8-6s6.5 2 8 6"/></svg>';
 const ICON_BOT = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="10" y="10" width="4" height="4"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>';
@@ -332,7 +333,7 @@ async function send(text){
     const res = await fetch("/chat", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({message, system, max_tokens: maxTokens}),
+      body: JSON.stringify({message, system, max_tokens: maxTokens, history: conversation.slice()}),
     });
     if(!res.ok){
       const j = await res.json().catch(() => ({}));
@@ -382,6 +383,9 @@ async function send(text){
     errText = errText || e.message || "connection error";
   }
   bubble.classList.remove("streaming");
+  if(full.trim()){  // remember this exchange for the next turn's context
+    conversation.push({role: "user", content: message}, {role: "assistant", content: full});
+  }
   if(errText && !full){
     body.innerHTML = '<span style="color:var(--danger)">' + esc(errText) + "</span>";
   } else if(errText){
@@ -402,6 +406,7 @@ inputEl.addEventListener("keydown", e => {
 stopBtn.addEventListener("click", () => { fetch("/stop", {method: "POST"}).catch(() => {}); });
 $("#clearBtn").addEventListener("click", () => {
   if(generating) return;
+  conversation.length = 0;
   for(const el of [...wrapEl.children]) if(el !== heroEl) el.remove();
   heroEl.style.display = "";
   inputEl.focus();

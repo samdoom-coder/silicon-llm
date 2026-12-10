@@ -34,18 +34,41 @@ gen_lock = threading.Lock()
 cancel_event = threading.Event()
 
 
-def build_prompt(message, system=""):
-    sys_part = f"<|im_start|>system\n{system.strip()}<|im_end|>\n" if system.strip() else ""
-    return (f"{sys_part}<|im_start|>user\n{message}<|im_end|>\n"
-            f"<|im_start|>assistant\n<think>\n\n</think>\n")
+def build_prompt(message, system="", history=None):
+    """Full multi-turn chat prompt: system (optional), then every completed
+    user/assistant turn, then the new user turn and generation prompt."""
+    parts = []
+    if system.strip():
+        parts.append(f"<|im_start|>system\n{system.strip()}<|im_end|>\n")
+    for turn in history or []:
+        role, content = turn["role"], turn["content"]
+        if role == "user":
+            parts.append(f"<|im_start|>user\n{content}<|im_end|>\n")
+        else:  # assistant turns were generated after the empty think block
+            parts.append(f"<|im_start|>assistant\n<think>\n\n</think>\n{content}<|im_end|>\n")
+    parts.append(f"<|im_start|>user\n{message}<|im_end|>\n")
+    parts.append("<|im_start|>assistant\n<think>\n\n</think>\n")
+    return "".join(parts)
 
 
-def generate(message, system, max_tokens, emit):
+def encode_prompt(message, system, history):
+    """Tokenize the full conversation, dropping oldest history turns until
+    it fits the context with room left to generate."""
+    budget = MAX_SEQ - 1 - 256  # always leave >=256 tokens of generation room
+    hist = list(history or [])
+    while True:
+        ids = TOK.encode(build_prompt(message, system, hist), add_special_tokens=False).ids
+        if len(ids) <= budget or not hist:
+            return ids
+        hist = hist[2:] if len(hist) >= 2 else hist[1:]
+
+
+def generate(message, system, max_tokens, emit, history=None):
     """Run one greedy generation, emitting SSE events via emit(name, data)."""
     # The CUDA context was created on the main thread; make it current on
     # this worker thread before launching any kernels.
     t4ptx._libcu.cuCtxSetCurrent(ctypes.c_void_p(ENG.g.ctx.value))
-    ids = TOK.encode(build_prompt(message, system), add_special_tokens=False).ids
+    ids = encode_prompt(message, system, history)
     if not ids:
         emit("error", {"message": "empty prompt"})
         return
@@ -155,8 +178,14 @@ class Handler(BaseHTTPRequestHandler):
                     cancel_event.set()
                     raise
 
+            history = []
+            for turn in (req.get("history") or [])[-100:]:
+                if isinstance(turn, dict) and turn.get("role") in ("user", "assistant"):
+                    history.append({"role": turn["role"],
+                                    "content": str(turn.get("content") or "")[:8000]})
             try:
-                generate(message, str(req.get("system") or ""), req.get("max_tokens"), emit)
+                generate(message, str(req.get("system") or ""), req.get("max_tokens"),
+                         emit, history)
             except (BrokenPipeError, ConnectionError):
                 pass
             except Exception as e:  # keep the stream protocol on engine errors
