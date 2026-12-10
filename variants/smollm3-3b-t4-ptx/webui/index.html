@@ -239,6 +239,11 @@ const inputEl = $("#input"), sendBtn = $("#sendBtn"), stopBtn = $("#stopBtn");
 const statusDot = $("#statusDot"), statusText = $("#statusText");
 let generating = false;
 const conversation = [];  // completed {role, content} turns, sent as context
+function newSessionId(){
+  return (window.crypto && crypto.randomUUID) ? crypto.randomUUID()
+    : "s" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+}
+let sessionId = newSessionId();  // server continues this session's KV cache
 
 const ICON_USER = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4 5-6 8-6s6.5 2 8 6"/></svg>';
 const ICON_BOT = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="10" y="10" width="4" height="4"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>';
@@ -333,7 +338,7 @@ async function send(text){
     const res = await fetch("/chat", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({message, system, max_tokens: maxTokens, history: conversation.slice()}),
+      body: JSON.stringify({message, system, max_tokens: maxTokens, history: conversation.slice(), session_id: sessionId}),
     });
     if(!res.ok){
       const j = await res.json().catch(() => ({}));
@@ -407,6 +412,7 @@ stopBtn.addEventListener("click", () => { fetch("/stop", {method: "POST"}).catch
 $("#clearBtn").addEventListener("click", () => {
   if(generating) return;
   conversation.length = 0;
+  sessionId = newSessionId();  // fresh server-side KV state (full re-encode next turn)
   for(const el of [...wrapEl.children]) if(el !== heroEl) el.remove();
   heroEl.style.display = "";
   inputEl.focus();

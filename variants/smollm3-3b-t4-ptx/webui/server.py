@@ -33,6 +33,11 @@ print(f"engine ready on {ENG.g.name}", flush=True)
 gen_lock = threading.Lock()
 cancel_event = threading.Event()
 
+# Single active conversation's KV-cache state (the engine has one KV cache).
+# length = tokens already in the cache; tail = generated token ids from the
+# last reply that were never fed through step() (replay them next turn).
+STATE = {"session": None, "system": None, "length": 0, "tail": []}
+
 
 def build_prompt(message, system="", history=None):
     """Full multi-turn chat prompt: system (optional), then every completed
@@ -63,27 +68,48 @@ def encode_prompt(message, system, history):
         hist = hist[2:] if len(hist) >= 2 else hist[1:]
 
 
-def generate(message, system, max_tokens, emit, history=None):
-    """Run one greedy generation, emitting SSE events via emit(name, data)."""
+def generate(message, system, max_tokens, emit, history=None, session_id=""):
+    """Run one greedy generation, emitting SSE events via emit(name, data).
+
+    If this session already has KV state, only the new suffix tokens are
+    prefilled (previous reply's unfed tail + <|im_end|> + the new user
+    turn) at their absolute positions -- no full-history re-encode.
+    Otherwise the full conversation from `history` is encoded from pos 0.
+    """
+    global STATE
     # The CUDA context was created on the main thread; make it current on
     # this worker thread before launching any kernels.
     t4ptx._libcu.cuCtxSetCurrent(ctypes.c_void_p(ENG.g.ctx.value))
-    ids = encode_prompt(message, system, history)
+
+    ids, pos0, incremental = [], 0, False
+    if session_id and STATE["session"] == session_id and STATE["system"] == system \
+            and STATE["length"] > 0:
+        suffix_text = ("<|im_end|>\n"
+                       f"<|im_start|>user\n{message}<|im_end|>\n"
+                       "<|im_start|>assistant\n<think>\n\n</think>\n")
+        suffix = list(STATE["tail"]) + TOK.encode(suffix_text, add_special_tokens=False).ids
+        if STATE["length"] + len(suffix) + 256 < MAX_SEQ:
+            ids, pos0, incremental = suffix, STATE["length"], True
+    if not incremental:
+        ids, pos0 = encode_prompt(message, system, history), 0
+
     if not ids:
         emit("error", {"message": "empty prompt"})
         return
-    if len(ids) >= MAX_SEQ - 1:
-        emit("error", {"message": f"prompt too long ({len(ids)} tokens, max {MAX_SEQ})"})
+    if pos0 + len(ids) >= MAX_SEQ - 1:
+        emit("error", {"message": f"prompt too long ({pos0 + len(ids)} tokens, max {MAX_SEQ})"})
         return
-    max_tokens = max(1, min(int(max_tokens or 256), 1024, MAX_SEQ - len(ids) - 1))
+    max_tokens = max(1, min(int(max_tokens or 256), 1024, MAX_SEQ - (pos0 + len(ids)) - 1))
 
     t0 = time.perf_counter()
-    ENG.prefill(ids)
+    ENG.prefill(ids, pos0=pos0)
+    fed = pos0 + len(ids)  # tokens now resident in the KV cache
     nxt = ENG.argmax()
-    emit("meta", {"prompt_tokens": len(ids), "ttft_s": round(time.perf_counter() - t0, 3)})
+    emit("meta", {"prompt_tokens": fed, "prefill_tokens": len(ids),
+                  "incremental": incremental, "ttft_s": round(time.perf_counter() - t0, 3)})
 
     out, sent = [], ""
-    pos, steps = len(ids), 0
+    pos, steps = fed, 0
     t0 = time.perf_counter()
     stopped = False
     while nxt != EOS and len(out) < max_tokens and not cancel_event.is_set():
@@ -102,6 +128,10 @@ def generate(message, system, max_tokens, emit, history=None):
     if cancel_event.is_set():
         stopped = True
     dec = time.perf_counter() - t0
+    # Record KV state for the next incremental turn: tokens stepped into
+    # the cache plus any generated tail tokens not yet fed (out[steps:]).
+    STATE = {"session": session_id, "system": system,
+             "length": fed + steps, "tail": out[steps:]}
     emit("done", {
         "tokens": len(out),
         "decode_steps": steps,
@@ -185,7 +215,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "content": str(turn.get("content") or "")[:8000]})
             try:
                 generate(message, str(req.get("system") or ""), req.get("max_tokens"),
-                         emit, history)
+                         emit, history, str(req.get("session_id") or "")[:64])
             except (BrokenPipeError, ConnectionError):
                 pass
             except Exception as e:  # keep the stream protocol on engine errors

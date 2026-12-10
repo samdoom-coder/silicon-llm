@@ -211,18 +211,20 @@ class Engine:
             g.gemv(self.embed[0], self.embed[1], self.h, self.logits, VOCAB, HIDDEN)
         g.sync()
 
-    def prefill(self, ids):
+    def prefill(self, ids, pos0=0):
         """Batched prompt prefill: BATCH tokens per GEMM pass (weights read
         once per chunk instead of once per token), causal per-token
         attention over the KV cache, padded final chunk.  Fills the KV
-        cache for positions [0, len(ids)) and leaves last-token logits in
-        self.logits, exactly like stepping each token with step().
-        Assumes an empty cache (position 0), like step() callers do."""
+        cache for positions [pos0, pos0+len(ids)) and leaves last-token
+        logits in self.logits, exactly like stepping each token with
+        step().  pos0 > 0 continues an existing KV cache incrementally:
+        only the new tokens are processed, earlier positions untouched."""
         g = self.g
         scale = 1.0 / np.sqrt(HEAD_DIM)
         nqkv = (N_Q + 2 * N_KV) * HEAD_DIM
-        for start in range(0, len(ids), BATCH):
-            chunk = ids[start:start + BATCH]
+        for chunk_off in range(0, len(ids), BATCH):
+            start = pos0 + chunk_off
+            chunk = ids[chunk_off:chunk_off + BATCH]
             padded = chunk + [0] * (BATCH - len(chunk))
             for t, tok in enumerate(padded):
                 g.embed(self.embed[0], self.embed[1], tok,
