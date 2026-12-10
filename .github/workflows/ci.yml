@@ -128,3 +128,25 @@ jobs:
           assert not miss, miss
           print("Qwen3-8B PTX entries OK")
           PY
+
+  smollm3-syntax:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: variants/smollm3-3b-t4-ptx
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install numpy
+      - run: python -m py_compile smollm3_ptx.py smollm3_model.py test_smollm3_ptx.py run_smollm3.py validate_smollm3.py
+      - name: PTX inventory
+        run: |
+          python - <<'PY'
+          import smollm3_ptx
+          ks = ["copy2g", "attn_gqa", "add_rmsnorm", "add_loop"]
+          miss = [k for k in ks if f".visible .entry {k}(" not in smollm3_ptx.PTXSM]
+          assert not miss, miss
+          print("SmolLM3-3B PTX entries OK")
+          PY

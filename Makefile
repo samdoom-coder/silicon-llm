@@ -3,6 +3,7 @@ QWEN17 := variants/qwen3-1.7b-t4-ptx
 QWEN34 := variants/qwen3-4b-instruct-t4-ptx
 QWEN38 := variants/qwen3-8b-gguf-t4-ptx
 QWEN35 := variants/qwen3.5-4b-t4-ptx
+SMOL := variants/smollm3-3b-t4-ptx
 MODEL17_DIR ?= $(CURDIR)/models/qwen3-1.7b
 CACHE17_DIR ?= $(CURDIR)/models/qwen3-1.7b-q8-t4
 MODEL34_DIR ?= $(CURDIR)/models/qwen3-4b-instruct-2507
@@ -11,10 +12,12 @@ MODEL38_DIR ?= $(CURDIR)/models/qwen3-8b-gguf
 CACHE38_DIR ?= $(CURDIR)/models/qwen3-8b-q8-t4
 MODEL35_DIR ?= $(CURDIR)/models/qwen3.5-4b
 CACHE35_DIR ?= $(CURDIR)/models/qwen3.5-4b-q8-t4
+MODEL_SMOL_DIR ?= $(CURDIR)/models/smollm3-3b
+CACHE_SMOL_DIR ?= $(CURDIR)/models/smollm3-3b-q8-t4
 PROMPT ?= The history of the computer is a story of
 MAX_NEW ?= 128
 
-.PHONY: help qwen3-t4-test qwen3-t4-run qwen3-t4-bench qwen3-t4-validate qwen3-t4-cubin qwen17-test qwen17-run qwen17-cubin download-qwen17 qwen34-test qwen34-run qwen34-cubin download-qwen34 qwen38-test qwen38-run qwen38-cubin download-qwen38 qwen35-test qwen35-run qwen35-cubin download-qwen35 clean
+.PHONY: help qwen3-t4-test qwen3-t4-run qwen3-t4-bench qwen3-t4-validate qwen3-t4-cubin qwen17-test qwen17-run qwen17-cubin download-qwen17 qwen34-test qwen34-run qwen34-cubin download-qwen34 qwen38-test qwen38-run qwen38-cubin download-qwen38 qwen35-test qwen35-run qwen35-cubin download-qwen35 smollm3-test smollm3-run smollm3-cubin download-smollm3 clean
 
 help:
 	@echo "silicon-llm"
@@ -39,6 +42,10 @@ help:
 	@echo "  make qwen35-run          - Qwen3.5-4B text-only generation"
 	@echo "  make qwen35-cubin        - rebuild qwen35_sm75.cubin"
 	@echo "  make download-qwen35     - download Qwen/Qwen3.5-4B"
+	@echo "  make smollm3-test        - SmolLM3-3B PTX kernel tests"
+	@echo "  make smollm3-run         - SmolLM3-3B generation"
+	@echo "  make smollm3-cubin       - rebuild smollm3_sm75.cubin"
+	@echo "  make download-smollm3    - download HuggingFaceTB/SmolLM3-3B"
 	@echo "  make download-qwen3      - download Qwen/Qwen3-0.6B"
 	@echo "  make clean               - remove generated files"
 
@@ -109,6 +116,19 @@ qwen35-cubin:
 download-qwen35:
 	$(QWEN35)/scripts/download_model.sh "$(MODEL35_DIR)"
 
+smollm3-test:
+	cd $(SMOL) && python3 test_smollm3_ptx.py
+
+smollm3-run:
+	cd $(SMOL) && SMOLLM3_MODEL_DIR="$(MODEL_SMOL_DIR)" SMOLLM3_CACHE_DIR="$(CACHE_SMOL_DIR)" \
+		python3 run_smollm3.py --prompt "$(PROMPT)" --max-new $(MAX_NEW)
+
+smollm3-cubin:
+	cd $(SMOL) && ./build_cubin.sh
+
+download-smollm3:
+	$(SMOL)/scripts/download_model.sh "$(MODEL_SMOL_DIR)"
+
 download-qwen3:
 	./scripts/download_qwen3_0.6b.sh
 
@@ -118,3 +138,4 @@ clean:
 	rm -rf $(QWEN34)/__pycache__ $(QWEN34)/qwen34.ptx
 	rm -rf $(QWEN38)/__pycache__ $(QWEN38)/qwen38.ptx
 	rm -rf $(QWEN35)/__pycache__ $(QWEN35)/qwen35.ptx
+	rm -rf $(SMOL)/__pycache__ $(SMOL)/smollm3.ptx
