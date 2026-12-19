@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Minimal OpenAI-compatible HTTP server + browser chat page for the
-Stage 3 silicon-llm Muse Glimmer engine (MMA prefill + suffix-draft spec).
+Stage 4 silicon-llm Muse Glimmer engine (MMA prefill + DFlash-2 speculative
+decoding; falls back to suffix drafting if the assistant weights are absent).
 
 Endpoints:
   GET  /                      tiny chat web page
@@ -11,8 +12,10 @@ Endpoints:
                               when temperature == 0, host sampling otherwise
 
 Single-request server (generation serialized by a lock). Greedy decoding
-(--temperature 0) uses Engine.greedy_spec (suffix/n-gram drafter + batched
-MMA verify + adaptive fallback). Bind to 127.0.0.1 unless you add `--host`.
+(--temperature 0) uses Engine.greedy_dflash (5-layer INT4 assistant drafter,
+block-16 proposals, 16-token target verification) when assistant weights are
+loaded, otherwise the zero-model suffix drafter. Bind to 127.0.0.1 unless you
+add `--host`.
 """
 import argparse
 import json
@@ -32,7 +35,7 @@ from run_muse import render_chat, ChatParser, sample_token, TOK_EOT
 
 HTML = """<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Muse Glimmer 1.5 — silicon-llm PTX</title>
+<title>Muse Glimmer 1.5 — silicon-llm PTX + DFlash-2</title>
 <style>
 body{font-family:system-ui,sans-serif;max-width:860px;margin:0 auto;padding:16px;background:#0f1117;color:#e6e8ee}
 #log{display:flex;flex-direction:column;gap:10px;min-height:50vh}
@@ -47,11 +50,11 @@ button:disabled{opacity:.5}
 #meta{color:#8b94a8;font-size:12px;margin-top:8px;white-space:pre}
 select,input{background:#121826;color:#e6e8ee;border:1px solid #2a3550;border-radius:8px;padding:6px}
 </style></head><body>
-<h2>Muse Glimmer 1.5 30B · silicon-llm PTX engine</h2>
+<h2>Muse Glimmer 1.5 30B · silicon-llm PTX engine + DFlash-2</h2>
 <div id="ctrl">Reasoning:
 <select id="effort"><option>low</option><option>medium</option><option>high</option><option>xhigh</option></select>
  max tokens: <input id="maxTok" type="number" value="512" min="8" max="4096" style="width:80px">
- <label><input type="checkbox" id="spec" checked> suffix-spec decode</label></div>
+ <label><input type="checkbox" id="spec" checked> DFlash-2 speculative decode</label></div>
 <div id="log"></div>
 <div id="row"><textarea id="prompt" rows="2" placeholder="Ask something..."></textarea>
 <button id="send">Send</button></div>
@@ -77,7 +80,7 @@ async function send(){
    if(m.reasoning_content){const t=document.createElement('div');t.className='think';t.textContent='thinking: '+m.reasoning_content;w.appendChild(t);}
    const b=document.createElement('div');b.textContent=m.content;w.appendChild(b);
    hist.push({role:'assistant',content:m.content});
-   const t=j.timings||{}; meta.textContent=`prefill ${t.prefill_tok_s?.toFixed(0)||'?'} tok/s · decode ${t.decode_tok_s?.toFixed(1)||'?'} tok/s · ${j.usage.completion_tokens} tok`+(t.acceptance!==undefined?` · draft acc ${(t.acceptance*100).toFixed(0)}%`:'')+(t.spec?' · spec':'');
+   const t=j.timings||{}; meta.textContent=`prefill ${t.prefill_tok_s?.toFixed(0)||'?'} tok/s · decode ${t.decode_tok_s?.toFixed(1)||'?'} tok/s · ${j.usage.completion_tokens} tok`+(t.mode?` · ${t.mode}`:'')+(t.acceptance!==null&&t.acceptance!==undefined?` · draft acc ${(t.acceptance*100).toFixed(0)}%`:'')+(t.emitted_per_round?` · ${t.emitted_per_round.toFixed(1)} tok/round`:'');
   }
  }catch(e){w.lastChild.textContent='ERROR: '+e;}
  btn.disabled=false;
@@ -142,13 +145,29 @@ def generate_chat(req):
             return None, 400, {"error": {"message": "prompt exceeds context window"}}
 
     t0 = time.perf_counter()
+    mode = "batch1"
+    rounds = None
+    acceptance = None
+    emitted_per_round = None
     if temperature <= 0:
-        if want_spec:
+        if want_spec and getattr(eng, "draft_enabled", False):
+            out_ids = eng.greedy_dflash(ids, max_new=max_new,
+                                        stop_ids=(EOS_ID, TOK_EOT))
+            st = eng.last_spec_stats
+            decode_s = st["seconds"]
+            acceptance = st["acceptance"]
+            rounds = st["rounds"]
+            emitted_per_round = (len(out_ids) / rounds) if rounds else None
+            mode = "dflash"
+        elif want_spec:
             out_ids = eng.greedy_spec(ids, max_new=max_new, draft_k=8,
                                       stop_ids=(EOS_ID, TOK_EOT))
             st = eng.last_spec_stats
             decode_s = st["seconds"]
             acceptance = st["acceptance"]
+            rounds = st["rounds"]
+            emitted_per_round = (len(out_ids) / rounds) if rounds else None
+            mode = "suffix"
         else:
             eng.prefill(ids, mma=True)
             pos = len(ids)
@@ -166,7 +185,6 @@ def generate_chat(req):
                 nxt = eng.next_token_fast()
             decode_s = time.perf_counter() - t1
             st = {}
-            acceptance = None
     else:
         eng.prefill(ids, mma=True)
         rng = np.random.default_rng(seed)
@@ -194,6 +212,12 @@ def generate_chat(req):
         parser.feed(t)
         if parser.done:
             break
+    if not parser.done and parser.recipient is not None and parser.cur:
+        tail = tok.decode(parser.cur, skip_special_tokens=False)
+        if parser.recipient == "self":
+            parser.reasoning.append(tail)
+        elif parser.recipient in ("user", "commentary"):
+            parser.content.append(tail)
     reasoning = "".join(parser.reasoning).strip()
     content = "".join(parser.content).strip()
     if not content and not reasoning:
@@ -205,8 +229,10 @@ def generate_chat(req):
         "prefill_tokens": len(ids),
         "completion_tokens": len(out_ids),
         "spec": want_spec,
-        "rounds": st.get("rounds"),
+        "mode": mode,
+        "rounds": rounds if rounds is not None else st.get("rounds"),
         "acceptance": acceptance,
+        "emitted_per_round": emitted_per_round,
         "total_s": total_s,
     }
     resp = {
@@ -250,12 +276,28 @@ def generate_raw(req):
         if max_new <= 0:
             return None, 400, {"error": {"message": "prompt exceeds context window"}}
     t0 = time.perf_counter()
+    mode = "batch1"
+    rounds = None
+    acceptance = None
+    emitted_per_round = None
     if temperature <= 0:
-        if bool(req.get("spec", State.use_spec)):
+        want_spec = bool(req.get("spec", State.use_spec))
+        if want_spec and getattr(eng, "draft_enabled", False):
+            out_ids = eng.greedy_dflash(ids, max_new=max_new, stop_ids=(EOS_ID,))
+            st = eng.last_spec_stats
+            decode_s = st["seconds"]
+            acceptance = st["acceptance"]
+            rounds = st["rounds"]
+            emitted_per_round = (len(out_ids) / rounds) if rounds else None
+            mode = "dflash"
+        elif want_spec:
             out_ids = eng.greedy_spec(ids, max_new=max_new, draft_k=8, stop_ids=(EOS_ID,))
             st = eng.last_spec_stats
             decode_s = st["seconds"]
             acceptance = st["acceptance"]
+            rounds = st["rounds"]
+            emitted_per_round = (len(out_ids) / rounds) if rounds else None
+            mode = "suffix"
         else:
             eng.prefill(ids, mma=True)
             pos = len(ids); out_ids = []
@@ -268,7 +310,7 @@ def generate_raw(req):
                 eng.step(nxt, pos); pos += 1
                 nxt = eng.next_token_fast()
             decode_s = time.perf_counter() - t1
-            st = {}; acceptance = None
+            st = {}
     else:
         eng.prefill(ids, mma=True)
         rng = np.random.default_rng(int(req.get("seed") or 0))
@@ -293,7 +335,10 @@ def generate_raw(req):
                "decode_tok_s": len(out_ids) / max(decode_s, 1e-9),
                "prefill_tokens": len(ids), "completion_tokens": len(out_ids),
                "spec": temperature <= 0 and bool(req.get("spec", State.use_spec)),
-               "rounds": st.get("rounds"), "acceptance": acceptance,
+               "mode": mode,
+               "rounds": rounds if rounds is not None else st.get("rounds"),
+               "acceptance": acceptance,
+               "emitted_per_round": emitted_per_round,
                "total_s": total_s}
     return {"id": f"cmpl-{int(time.time()*1000)}", "object": "text_completion",
             "created": int(time.time()), "model": "muse-glimmer-1.5",
@@ -331,6 +376,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             return self._send(200, {"status": "ok", "engine": "silicon-llm-ptx",
                                     "model": "muse-glimmer-1.5",
+                                    "draft": bool(getattr(State.eng, "draft_enabled", False)),
                                     "busy": State.lock.locked()})
         if self.path == "/v1/models":
             return self._send(200, {"object": "list", "data": [{
@@ -364,8 +410,8 @@ class Handler(BaseHTTPRequestHandler):
             t = resp["timings"]
             print(f"[gen] prompt={t['prefill_tokens']} out={t['completion_tokens']} "
                   f"prefill={t['prefill_tok_s']:.0f} tok/s decode={t['decode_tok_s']:.1f} tok/s "
-                  f"spec={t['spec']} acc={t['acceptance']} total={t['total_s']:.2f}s",
-                  flush=True)
+                  f"mode={t.get('mode')} spec={t['spec']} acc={t['acceptance']} "
+                  f"rounds={t.get('rounds')} total={t['total_s']:.2f}s", flush=True)
             return self._send(200, resp)
         except Exception as e:
             import traceback
@@ -388,11 +434,12 @@ def main():
     State.default_effort = args.reasoning_effort
     State.use_spec = not args.no_spec
     State.tok = Tokenizer.from_file(str(MODEL_DIR / "tokenizer.json"))
-    print("loading Muse Glimmer PTX engine (MMA prefill, suffix-spec decode)...", flush=True)
+    print("loading Muse Glimmer PTX engine (MMA prefill, DFlash-2 decode)...", flush=True)
     State.eng = Engine(max_seq=args.max_seq, verbose=True)
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"serving on http://{args.host}:{args.port}  (max_seq={args.max_seq}, "
-          f"reasoning_effort={args.reasoning_effort}, spec={State.use_spec})", flush=True)
+          f"reasoning_effort={args.reasoning_effort}, spec={State.use_spec}, "
+          f"draft={bool(getattr(State.eng, 'draft_enabled', False))})", flush=True)
     srv.serve_forever()
 
 

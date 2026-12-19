@@ -371,3 +371,83 @@ dequant to fp32), conv/feature projection, candidate selector, tap gathering
 from target layer outputs (pf hidden states at 5 layers), block-16 masked
 drafting, and mapping its sampled block into `verify_batch`. Target ~7–8
 accepted tokens per ~30–40 ms round → 200–300 tok/s.
+
+
+---
+
+# Stage 4 — DFlash-2 assistant notes
+
+## Draft model forward (validated against a PyTorch CPU reference)
+
+- Reference: `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant`, config
+  `DFlash2DraftModel`, 5 causal-free layers, SWA-2048 all layers,
+  `block_size=16`, mask id 201818, taps at target post-FFN residuals of
+  layers `[1,13,25,37,49]`, conv kernel 2 / groups 16, selector rank 256
+  top_k 16, `fc [6656, 33280]` q4, per-layer q/k/v/o/gate/up/down q4
+  (`q,k,v` concatenated to `[6144,6656]`, `k+v` to `[2048,6656]`,
+  `gate+up` to `[39936,6656]`), 45 BF16 tensors.
+- Tap layout: `[row][tap][6656]` BF16 (`capture_taps` converts target FP32
+  residuals after layers 1/13/25/37/49 during prefill/verify). Context
+  `fc -> hidden_norm` gives `[row, 6656]`; each layer projects context K/V
+  (k_norm + RoPE at absolute committed position) into a BF16 ring
+  `[2048][8][128]` per layer and V ring; `draft_ctx_kv` writes only rows
+  `< count` (16-row chunks).
+- Noise block: ids `[anchor, 201818 x15]` -> raw target q4 embedding (no
+  norm) -> per layer: input RMSNorm -> conv kernel projection (dense BF16
+  `dm_32_256`) -> grouped dynamic causal 2-tap conv (`dconv16` side 0) ->
+  qkv W4A8 (`q4gemm_mma16_bf16` / split-K) -> Q/K RMSNorm + RoPE (`cos/sin`
+  tables shared with target, pairs t,t+64) -> attention over ring context
+  window `[max(0,pos+r-2047), pos-1]` plus all 16 noise rows bidirectional
+  (`draft_attn16`, 1 warp per (row,head), online softmax) -> o W4A8 ->
+  conv side 1 + residual -> post_attn RMSNorm -> conv projection/conv ->
+  gate+up W4A8 -> SwiGLU BF16 -> down W4A8 -> conv side 1 + residual.
+  Final RMSNorm -> target lm_head q4 raw logits (no multiplier/softcap) ->
+  top-16 per block row 1..15 -> selector projection/pairs/choose.
+- Reference comparison on the prompt "The capital of France is" with six
+  prompt taps: context K/V matched to 1e-3 relative (BF16 rounding of the
+  different fp32 accumulation order), final draft norm matched to ~1%
+  relative norm, and proposals matched exactly for the tested block. Draft
+  kernels `test_dflash_kernels.py` match their float/BF16 NumPy references.
+
+## Target verify 16-token path
+
+- `q4gemm_mma16_c128`: 8 warps, tile = 16 tokens x 128 output cols (2 N8
+  tiles/warp), shared A (16x256 int8, stride 272) + shared B (128x128 B,
+  stride 144), 86 regs, 22.8 KB smem. 16-token verify gate: 0.07/0.04/
+  0.20/0.15 ms for qkvg/o/mlpg/down at boost clocks (52-layer GEMM sum
+  ~26 ms vs ~23 ms DRAM floor); `q4gemm_mma16_bf16_c128` adds BF16 output
+  for draft A8 linears.
+- Split-K variants (`q4gemm_mma16_sk[64/128]` + `gemm_split_reduce[_bf16]`)
+  write raw fp32 partials `[(split*16+row)*N+col]` and reduce * xsc -> fp32
+  or BF16. Unit tests: nsplit=1 bit-exact vs non-split; nsplit 2/3 rel err
+  ~4e-7. Under the sustained 220 W cap split-K is roughly neutral for the
+  target verify (occupancy was already sufficient) but helps the draft A8
+  linears (e.g. down 0.24 -> 0.11 ms in the kernel bench).
+- Fused small kernels (all bit-exact vs unfused reference):
+  `rmsnorm_w_quant_rows_canon` (15 us vs 28 us pair),
+  `qknorm_rope_kv_rows` (24 us vs 41 us 3 kernels),
+  `sigmoid_mul_quant_strided` (14 us vs 25 us),
+  `post_add_pre_quant_rows` (19.5 us vs 28 us),
+  `post_add_pre_quant_part3` (reduce + residual + next-layer norm/quant),
+  `silu_mul_quant_split` at 1024 threads/row (15 us vs 24 us pair).
+- `_forward_batch` MMA loop restructured: first layer input norm+quant
+  before loop; each layer's post-FFN residual + next input norm+quant fused
+  through `post_add_pre_quant_part3` (verify) or `post_add_pre_quant_rows`
+  (prefill); final layer uses `post_norm_add_rows`; taps captured after the
+  residual update.
+
+## Power cap finding
+
+The aiccloud RTX 3090 container enforces a 220 W power limit (nvidia-smi
+`power.limit 220.00 W`, `clocks_throttle_reasons.active = 0x4` SW Power Cap).
+Under sustained int8 MMA (even a single packed-weight GEMM on lm_head), SM
+clock settles around 450-900 MHz at ~219 W; a plain memcpy kernel reaches
+835 GB/s at ~1450 MHz/219 W. Because the full round (draft + 16-token target
+verify) reads ~15.6 GB of weights, time is close to an energy wall:
+`verify ~32 ms GPU + draft ~6 ms` ≈ 42 ms/round. Every fusion above improved
+isolated high-clock timings but left steady 220 W round time near 42 ms.
+With em/round ~8-12.5 this gives 150-285 tok/s depending on prompt
+acceptance. Strata's reported 250-317 tok/s / ~25 ms round on one 3090 was
+measured with CUDA 13 at stock power (~350 W); energy per round is similar.
+To reach 250-300 tok/s consistently on this workload, raise the instance
+power limit or use a higher-TDP GPU / multi-GPU split.

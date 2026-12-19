@@ -208,6 +208,8 @@ def main():
     ap.add_argument("--reasoning-effort", default="low",
                     choices=["low", "medium", "high", "xhigh"])
     ap.add_argument("--raw-out", action="store_true", help="do not parse chat control tokens")
+    ap.add_argument("--dflash", action="store_true",
+                    help="DFlash-2 assistant speculative decoding (greedy only; block-16 proposals)")
     ap.add_argument("--spec", action="store_true",
                     help="suffix/n-gram speculative decoding (greedy only; verified with batched MMA passes)")
     ap.add_argument("--draft-k", type=int, default=8, help="max draft tokens per speculative round")
@@ -232,6 +234,35 @@ def main():
     eng = Engine(max_seq=args.max_seq, device=args.device, verbose=args.verbose_load)
     rng = np.random.default_rng(args.seed)
     greedy = args.temperature <= 0
+
+    if args.dflash:
+        if not greedy:
+            raise SystemExit("--dflash requires greedy decoding (--temperature 0)")
+        stops = (EOS_ID, 200008) if args.chat else (EOS_ID,)
+        t0 = time.perf_counter()
+        out_ids = eng.greedy_dflash(ids, max_new=args.max_new, stop_ids=stops,
+                                    verbose=False)
+        total_s = time.perf_counter() - t0
+        st = eng.last_spec_stats
+        print(f"dflash decode {st['tokens']} tok in {st['seconds']:.2f}s "
+              f"({st['tok_s']:.1f} tok/s) | rounds={st['rounds']} "
+              f"accepted={st['accepted']}/{st['draft_tokens']} "
+              f"acc={st['acceptance']:.2f} | total {total_s:.2f}s",
+              file=sys.stderr)
+        parser = ChatParser(tok) if (args.chat and not args.raw_out) else None
+        if parser is not None:
+            for t in out_ids:
+                parser.feed(t)
+                if parser.done:
+                    break
+            reasoning = "".join(parser.reasoning).strip()
+            answer = "".join(parser.content).strip()
+            if args.show_reasoning and reasoning:
+                print(f"[reasoning] {reasoning}", file=sys.stderr)
+            print(answer if answer else tok.decode(out_ids, skip_special_tokens=True))
+        else:
+            print(tok.decode(out_ids, skip_special_tokens=False))
+        return
 
     t0 = time.perf_counter()
     eng.prefill(ids)
