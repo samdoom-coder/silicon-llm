@@ -411,3 +411,34 @@ floor.
   `verify_batch`, `greedy_spec` (suffix drafter)
 - `test_mma_prefill.py`, `validate_stage3.py`
 - `benchmarks/muse-glimmer-1.5-30b-rtx3090-ptx-stage3.md`
+
+---
+
+# HTTP server (Stage 3)
+
+`serve_muse.py` wraps the Stage 3 engine (MMA prefill + suffix-draft spec) in
+a small OpenAI-compatible server with a browser chat page:
+
+```bash
+# stop llama-server first (it owns 21 GB VRAM); the engine uses ~14.6 GB at 8192 ctx
+pkill -x llama-server
+cd silicon-llm/variants/muse-glimmer-1.5-30b-rtx3090-ptx
+python3 serve_muse.py --port 8080 --max-seq 8192 --reasoning-effort low
+# open http://localhost:8080  (or POST /v1/chat/completions)
+# back to llama.cpp UI: pkill -f serve_muse.py ; nohup /root/serve.sh > /root/logs/server.log 2>&1 &
+```
+
+Endpoints: `GET /` (minimal chat page), `GET /health`, `GET /v1/models`,
+`POST /v1/chat/completions` (`messages`, `max_tokens`, `temperature`,
+`reasoning_effort`; greedy temp=0 uses `greedy_spec`, temp>0 host sampling).
+Single-request, no streaming/auth/tools; bind stays on 127.0.0.1. Response
+includes `reasoning_content` and a `timings` block (prefill/decode tok/s,
+spec rounds & acceptance).
+
+CLI: `run_muse.py --prompt ... --max-new 96 --spec` for raw completion with
+the suffix drafter (e.g. 146 tok/s on loop prompts), or without `--spec` for
+plain greedy with MMA prefill.
+
+Measured via server: prefill 568-578 tok/s on chat prompts (~82 tok incl.
+template); short chat answer 44 tok/s decode; raw loop prompt ~146 tok/s
+(see Stage 3 notes for the baseline-vs-spec table).

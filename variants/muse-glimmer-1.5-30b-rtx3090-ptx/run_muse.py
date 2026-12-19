@@ -208,6 +208,9 @@ def main():
     ap.add_argument("--reasoning-effort", default="low",
                     choices=["low", "medium", "high", "xhigh"])
     ap.add_argument("--raw-out", action="store_true", help="do not parse chat control tokens")
+    ap.add_argument("--spec", action="store_true",
+                    help="suffix/n-gram speculative decoding (greedy only; verified with batched MMA passes)")
+    ap.add_argument("--draft-k", type=int, default=8, help="max draft tokens per speculative round")
     ap.add_argument("--show-reasoning", action="store_true", help="print parsed reasoning to stderr")
     ap.add_argument("--device", type=int, default=0)
     ap.add_argument("--verbose-load", action="store_true")
@@ -240,8 +243,26 @@ def main():
     pos = len(ids)
     out_ids = []
     parser = ChatParser(tok) if (args.chat and not args.raw_out) else None
+    if args.spec and not greedy:
+        raise SystemExit("--spec requires greedy decoding (--temperature 0)")
+    if args.spec:
+        stops = (EOS_ID, 200008) if args.chat else (EOS_ID,)
+        t0 = time.perf_counter()
+        out_ids = eng.greedy_spec(ids, max_new=args.max_new, draft_k=args.draft_k,
+                                  stop_ids=stops)
+        st = eng.last_spec_stats
+        print(f"spec decode {st['tokens']} tok in {st['seconds']:.2f}s "
+              f"({st['tok_s']:.1f} tok/s) | rounds={st['rounds']} "
+              f"draft_rounds={st['draft_rounds']} accepted={st['accepted']}/"
+              f"{st['draft_tokens']} acc={st['acceptance']:.2f}", file=sys.stderr)
+        if parser is not None:
+            for t in out_ids:
+                parser.feed(t)
+                if parser.done:
+                    break
+        dec_s = time.perf_counter() - t0
     t0 = time.perf_counter()
-    while len(out_ids) < args.max_new:
+    while (not args.spec) and len(out_ids) < args.max_new:
         if greedy:
             nxt = eng.next_token_fast()
         else:
@@ -258,9 +279,10 @@ def main():
             break
         eng.step(nxt, pos)
         pos += 1
-    dec_s = time.perf_counter() - t0
-    n_dec = max(1, len(out_ids) - 1)
-    print(f"decode {len(out_ids)} tok in {dec_s:.2f}s ({n_dec/dec_s:.1f} tok/s)", file=sys.stderr)
+    if not args.spec:
+        dec_s = time.perf_counter() - t0
+        n_dec = max(1, len(out_ids) - 1)
+        print(f"decode {len(out_ids)} tok in {dec_s:.2f}s ({n_dec/dec_s:.1f} tok/s)", file=sys.stderr)
 
     if parser is not None:
         reasoning = "".join(parser.reasoning).strip()
