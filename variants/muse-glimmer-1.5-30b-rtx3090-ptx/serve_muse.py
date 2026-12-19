@@ -233,6 +233,77 @@ def generate_chat(req):
     return resp, 200, None
 
 
+def generate_raw(req):
+    """Raw text completion (no chat template) - lets repetitive/code prompts use
+    the suffix drafter at full speed (e.g. 140+ tok/s on loop prompts)."""
+    prompt = req.get("prompt") or ""
+    if isinstance(prompt, list):
+        prompt = prompt[0] if prompt else ""
+    max_new = int(req.get("max_tokens") or req.get("max_completion_tokens") or 128)
+    max_new = max(1, min(max_new, State.max_new_cap))
+    temperature = float(req.get("temperature") if req.get("temperature") is not None else 0.0)
+    tok = State.tok
+    eng = State.eng
+    ids = [BOS_ID] + tok.encode(str(prompt), add_special_tokens=False).ids
+    if len(ids) + max_new > eng.max_seq:
+        max_new = eng.max_seq - len(ids)
+        if max_new <= 0:
+            return None, 400, {"error": {"message": "prompt exceeds context window"}}
+    t0 = time.perf_counter()
+    if temperature <= 0:
+        if bool(req.get("spec", State.use_spec)):
+            out_ids = eng.greedy_spec(ids, max_new=max_new, draft_k=8, stop_ids=(EOS_ID,))
+            st = eng.last_spec_stats
+            decode_s = st["seconds"]
+            acceptance = st["acceptance"]
+        else:
+            eng.prefill(ids, mma=True)
+            pos = len(ids); out_ids = []
+            t1 = time.perf_counter()
+            nxt = eng.next_token_fast()
+            for j in range(max_new):
+                out_ids.append(nxt)
+                if nxt == EOS_ID or j == max_new - 1:
+                    break
+                eng.step(nxt, pos); pos += 1
+                nxt = eng.next_token_fast()
+            decode_s = time.perf_counter() - t1
+            st = {}; acceptance = None
+    else:
+        eng.prefill(ids, mma=True)
+        rng = np.random.default_rng(int(req.get("seed") or 0))
+        pos = len(ids); out_ids = []
+        t1 = time.perf_counter()
+        for j in range(max_new):
+            logits = eng.final_logits()
+            nxt = sample_token(logits, rng, temperature,
+                               int(req.get("top_k") or 64),
+                               float(req.get("top_p") if req.get("top_p") is not None else 0.95),
+                               float(req.get("min_p") if req.get("min_p") is not None else 0.05))
+            out_ids.append(nxt)
+            if nxt == EOS_ID or j == max_new - 1:
+                break
+            eng.step(nxt, pos); pos += 1
+        decode_s = time.perf_counter() - t1
+        st = {}; acceptance = None
+    total_s = time.perf_counter() - t0
+    prefill_s = max(total_s - decode_s, 1e-6)
+    fin = "stop" if out_ids and out_ids[-1] == EOS_ID else "length"
+    timings = {"prefill_tok_s": len(ids) / prefill_s,
+               "decode_tok_s": len(out_ids) / max(decode_s, 1e-9),
+               "prefill_tokens": len(ids), "completion_tokens": len(out_ids),
+               "spec": temperature <= 0 and bool(req.get("spec", State.use_spec)),
+               "rounds": st.get("rounds"), "acceptance": acceptance,
+               "total_s": total_s}
+    return {"id": f"cmpl-{int(time.time()*1000)}", "object": "text_completion",
+            "created": int(time.time()), "model": "muse-glimmer-1.5",
+            "choices": [{"text": tok.decode(out_ids, skip_special_tokens=False),
+                         "finish_reason": fin, "index": 0}],
+            "usage": {"prompt_tokens": len(ids), "completion_tokens": len(out_ids),
+                      "total_tokens": len(ids) + len(out_ids)},
+            "timings": timings}, 200, None
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -268,7 +339,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, {"error": {"message": "not found"}})
 
     def do_POST(self):
-        if self.path != "/v1/chat/completions":
+        if self.path not in ("/v1/chat/completions", "/v1/completions"):
             return self._send(404, {"error": {"message": "not found"}})
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -284,7 +355,10 @@ class Handler(BaseHTTPRequestHandler):
             # context on this HTTP worker thread before any kernel launches.
             from int4_ptx import _init_libcu
             _init_libcu().cuCtxSetCurrent(State.eng.g.ctx)
-            resp, code, err = generate_chat(req)
+            if self.path == "/v1/completions":
+                resp, code, err = generate_raw(req)
+            else:
+                resp, code, err = generate_chat(req)
             if err is not None:
                 return self._send(code, err)
             t = resp["timings"]

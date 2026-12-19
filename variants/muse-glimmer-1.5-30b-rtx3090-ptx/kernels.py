@@ -1793,3 +1793,17 @@ class MuseGPU(GPU):
         self.launch("argmax_softcap_rows", [Logits, Out, ctypes.c_uint32(T),
                                             ctypes.c_uint32(M), ctypes.c_float(mult),
                                             ctypes.c_float(cap)], T, 256)
+
+    def attn_splitK(self, Q, Kc, Vc, Part, Out, pos0, T, qstr, outstr, hd,
+                    kvg, nkv, nsplit, scale, local, win):
+        qh = 32
+        self.launch("attn_split", [Q, Kc, Vc, Part, ctypes.c_uint32(pos0),
+                                   ctypes.c_uint32(T), ctypes.c_uint32(qstr),
+                                   ctypes.c_uint32(qh), ctypes.c_uint32(hd),
+                                   ctypes.c_uint32(kvg), ctypes.c_uint32(nkv),
+                                   ctypes.c_uint32(nsplit), ctypes.c_float(scale),
+                                   ctypes.c_uint32(1 if local else 0),
+                                   ctypes.c_uint32(win)], T * qh * nsplit, 32)
+        self.launch2("attn_split_merge", [Part, Out, ctypes.c_uint32(T),
+                                          ctypes.c_uint32(qh), ctypes.c_uint32(nsplit),
+                                          ctypes.c_uint32(outstr)], qh, T, 128)

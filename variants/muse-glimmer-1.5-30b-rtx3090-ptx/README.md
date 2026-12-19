@@ -442,3 +442,29 @@ plain greedy with MMA prefill.
 Measured via server: prefill 568-578 tok/s on chat prompts (~82 tok incl.
 template); short chat answer 44 tok/s decode; raw loop prompt ~146 tok/s
 (see Stage 3 notes for the baseline-vs-spec table).
+
+## Long-context decode fix (split-K attention) & raw completions endpoint
+
+Decode at 500-1000 token context was ~18-20 tok/s because `attn_warp_decode`
+used one warp per head (32 warps total, latency-bound): ~0.26 ms/layer at
+n=513 and ~1.0 ms/layer at n=2048 (≈13-52 ms/token across 52 layers).
+`attn_split` + `attn_split_merge` split each head's KV range across 8 warps
+(grid = T*32*8, block 32) writing fp32 partial (acc, m, l) and merge in a
+second kernel: n=513 0.042 ms/layer (6.1x), n=2048 0.106 ms/layer (9.5x),
+n=61 unchanged (0.041 ms). Used for decode (T=1) and verify/prefill batches
+with T<=32. Suffix-draft back-off is stricter: one zero-accept round skips
+drafting for 12 tokens, three failures disable drafting for the request.
+
+`POST /v1/completions` (raw prompt, no chat template) was added to
+`serve_muse.py` for high-acceptance checks:
+
+```powershell
+$body = @{ prompt="Q: What is 17 * 23?`nA: "; max_tokens=96; temperature=0 } | ConvertTo-Json
+$r = Invoke-RestMethod -Uri http://127.0.0.1:8080/v1/completions -Method Post -ContentType "application/json" -Body $body
+$r.timings       # decode_tok_s ~147, acceptance 1.0
+```
+
+Measured through the server after the fix:
+- raw loop prompt `/v1/completions`: **147.1 tok/s decode**, 96 tok in 0.71 s (acc 1.00)
+- long chat prompt (610 tok) `/v1/chat/completions`: **36.4 tok/s** decode (was 18.3)
+- short chat: 37.3 tok/s; prefill 533-578 tok/s
