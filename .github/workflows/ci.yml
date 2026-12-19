@@ -172,3 +172,25 @@ jobs:
           assert not miss, miss
           print("Mistral-7B PTX entries OK")
           PY
+
+  muse-glimmer-3090-syntax:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: variants/muse-glimmer-1.5-30b-rtx3090-ptx
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install numpy
+      - run: python -m py_compile int4_ptx.py test_int4_gemv.py bench_int4_gemv.py
+      - name: PTX inventory
+        run: |
+          python - <<'PY'
+          import int4_ptx
+          ks = ["q4gemv_gs256"]
+          miss = [k for k in ks if f".visible .entry {k}(" not in int4_ptx.PTX_SRC]
+          assert not miss, miss
+          print("Muse Glimmer 1.5 30B SM86 PTX entries OK")
+          PY
