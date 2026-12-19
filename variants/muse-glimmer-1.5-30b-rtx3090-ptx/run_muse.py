@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Run the Muse Glimmer 1.5 30B text engine on RTX 3090 (Stage 1).
+"""Run the Muse Glimmer 1.5 30B text engine on RTX 3090 (Stages 1-4).
 
 Examples:
   # raw completion (greedy)
   python3 run_muse.py --prompt "The capital of France is" --max-new 48
+
+  # DFlash-2 speculative decode (greedy; requires assistant weights)
+  python3 run_muse.py --chat --prompt "What is the capital of France?" \
+      --reasoning-effort low --max-new 64 --dflash
 
   # chat mode (renders the Muse Glimmer chat_template.jinja text format)
   python3 run_muse.py --chat --prompt "What is the capital of France?" \

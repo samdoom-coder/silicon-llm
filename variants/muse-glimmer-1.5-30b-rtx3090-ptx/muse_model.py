@@ -39,7 +39,6 @@ import time
 from pathlib import Path
 
 import numpy as np
-from safetensors import safe_open
 
 from kernels import MuseGPU, ptr_add
 from dflash import DFlash, DEFAULT_DRAFT_DIR
@@ -71,6 +70,40 @@ FINAL_LOGIT_SOFTCAP = 20.0
 BOS_ID = 200000
 EOS_ID = 200001
 PAD_ID = 200018
+
+
+class _ShardReader:
+    """Raw safetensors reader for the target shards (FP16/U8/BF16/FP32).
+
+    Reads header + tensor bytes with numpy only, so the runtime does not need
+    torch or the safetensors package (the weight layout is fixed by the
+    checkpoint spec: uint8 packed nibbles, fp16 scales/offsets, BF16 norms).
+    """
+    _DTYPES = {"U8": np.uint8, "F16": np.float16, "F32": np.float32,
+               "I32": np.int32, "I64": np.int64}
+
+    def __init__(self, path):
+        self.path = str(path)
+        with open(self.path, "rb") as f:
+            hlen = int.from_bytes(f.read(8), "little")
+            header = json.loads(f.read(hlen))
+        self.data_start = 8 + hlen
+        self.header = {k: v for k, v in header.items() if k != "__metadata__"}
+
+    def get(self, name):
+        e = self.header[name]
+        dtype, shape = e["dtype"], tuple(e["shape"])
+        a, b = e["data_offsets"]
+        if dtype == "BF16":
+            u = np.fromfile(self.path, dtype=np.uint16, count=(b - a) // 2,
+                            offset=self.data_start + a)
+            return (u.astype(np.uint32) << 16).view(np.float32).reshape(shape)
+        np_dt = self._DTYPES.get(dtype)
+        if np_dt is None:
+            raise ValueError(f"unsupported safetensors dtype {dtype} for {name}")
+        arr = np.fromfile(self.path, dtype=np_dt, count=(b - a) // np.dtype(np_dt).itemsize,
+                          offset=self.data_start + a)
+        return arr.reshape(shape)
 
 
 class Layer:
@@ -117,9 +150,9 @@ class Engine:
             shard = index[name]
             f = shards.get(shard)
             if f is None:
-                f = safe_open(str(MODEL_DIR / shard), framework="pt")
+                f = _ShardReader(MODEL_DIR / shard)
                 shards[shard] = f
-            return f.get_tensor(name)
+            return f.get(name)
 
         g = self.g
         keep = []
@@ -138,9 +171,9 @@ class Engine:
             wps, wss, wos = [], [], []
             M = G = 0
             for prefix in prefixes:
-                wp = get(prefix + ".weight_packed").numpy().view(np.uint8)
-                ws = get(prefix + ".weight_scale").numpy().astype(np.float16)
-                wo = get(prefix + ".weight_offset").numpy().astype(np.float16)
+                wp = np.ascontiguousarray(get(prefix + ".weight_packed"), dtype=np.uint8)
+                ws = np.ascontiguousarray(get(prefix + ".weight_scale"), dtype=np.float16)
+                wo = np.ascontiguousarray(get(prefix + ".weight_offset"), dtype=np.float16)
                 m, k2 = wp.shape
                 gg = ws.shape[1]
                 assert ws.shape == (m, gg) and wo.shape == (m, gg) and k2 == gg * 128
@@ -154,7 +187,7 @@ class Engine:
             return up(wp), up(ws), up(wo)
 
         def f32(name, centered=False):
-            t = get(name).float().numpy().astype(np.float32)
+            t = np.asarray(get(name), dtype=np.float32)
             if centered:
                 t = (1.0 + t).astype(np.float32)
             return up(t)

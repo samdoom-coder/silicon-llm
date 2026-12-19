@@ -1,4 +1,4 @@
-# Muse Glimmer 1.5 30B INT4 on RTX 3090 (SM86), hand-written PTX — Stage 0
+# Muse Glimmer 1.5 30B INT4 on RTX 3090 (SM86), hand-written PTX — Stages 0–4
 
 Part of [**silicon-llm**](../../README.md) — hand-written kernels for LLM
 inference across GPUs and CPUs.
@@ -6,31 +6,36 @@ inference across GPUs and CPUs.
 ![GPU](https://img.shields.io/badge/GPU-RTX%203090%20(SM86)-76b900)
 ![ISA](https://img.shields.io/badge/ISA-PTX%208.0%20%E2%86%92%20SM86%20SASS-blue)
 ![runtime](https://img.shields.io/badge/runtime-libcuda%20only-lightgrey)
-![status](https://img.shields.io/badge/status-stage%200%20(GEMV%20kernel)-yellow)
+![status](https://img.shields.io/badge/status-stage%204%20(DFlash--2%20spec)-brightgreen)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
-**Stages 0–3.** Hand-written PTX kernels for the canonical
-**fractional_q4 / INT8 activation** weight layout of
-[`meta-models/Muse-Glimmer-1.5-30B-INT4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4),
-with a NumPy reference test harness and a bandwidth benchmark over the real
-linear-module shapes of the 30B model.
+**Current state — Stage 4.** A self-contained, hand-written PTX inference
+engine for the canonical **fractional_q4 / INT8 activation** layout of
+[`meta-models/Muse-Glimmer-1.5-30B-INT4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4)
+plus the **DFlash-2 INT4 assistant drafter**
+([`Muse-Glimmer-1.5-30B-INT4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant)):
+INT8 tensor-core prefill, 16-token batched verification with DFlash-2
+block-16 proposals, and an OpenAI-compatible HTTP server + browser chat page
+with a DFlash-2 speculative decode loop (`serve_muse.py`, `run_muse.py`).
+On a single RTX 3090 (220 W cap): **556 tok/s prefill** (1024 tokens),
+**150–285 tok/s decode** on chat/code/reasoning prompts (up to ~330 tok/s on
+high-acceptance reasoning/loops; ~43 tok/s on open-ended prose where draft
+acceptance is low), vs **34 tok/s** batch-1 baseline.
 
 * **Stage 0** — the `q4gemv_gs256` GEMV kernel for the canonical fractional_q4
   weights + INT8 activations, with unit tests and a bandwidth benchmark.
 * **Stage 1** — a complete **text-only decode engine**: all 52 layers
   (hybrid sliding-window-2048 / global attention, gated GQA 32Q/2KV, qk-norm,
   sliding-only RoPE θ=5e5, centered RMSNorm, SwiGLU), embedding norm, lm_head
-  softcap, safetensors loader, tokenizer and Muse Glimmer chat-template
-  renderer/parser. Greedy generation runs at **~34 tok/s** on the power-capped
-  RTX 3090 (llama.cpp Q4_K no-draft measured 25.3 tok/s on the same box —
-  **1.34×** faster raw decode; the GGUF drafter-based 56 tok/s is a separate
-  speculative layer that Stage 3/4 can stack on top).
+  softcap, raw safetensors loader (numpy only), tokenizer and Muse Glimmer
+  chat-template renderer/parser. Greedy generation runs at **~34 tok/s** on
+  the power-capped RTX 3090 (llama.cpp Q4_K no-draft measured 25.3 tok/s on
+  the same box — **1.34×** faster raw decode).
 * **Stage 2** — **batched prefill**: a dp4a INT4×INT8 tiled GEMM
   (`q4gemm_gs256_t8/t16`) plus batched norms/rope/qk-norm and a barrier-free
   warp-per-query attention kernel. 1024-token prompt prefill runs at
   **110 tok/s** (tb=8) vs 33–36 tok/s token-by-token (**3.2×**), and prefill
-  logits are bit-identical to the batch-1 path (rel diff 0.0). Decode stays
-  ~33–34 tok/s.
+  logits are bit-identical to the batch-1 path (rel diff 0.0).
 * **Stage 3** — **INT8 tensor-core prefill + speculative verify**: hand-written
   `mma.m16n8k32` GEMM kernels (`q4gemm_mma`, tiled shared-memory
   `q4gemm_mma32`) with on-the-fly nibble→int8 unpack and canonical INT8
@@ -38,11 +43,115 @@ linear-module shapes of the 30B model.
   on 64–128-token prompts), short 13-token prompt 40.6 ms. A `verify_batch`
   path (all-position logits + per-row GPU argmax) plus a zero-model
   suffix/n-gram drafter with adaptive fallback adds **129–149 tok/s** decode on
-  repetitive/loop text (3.8–4.4×, 100% draft acceptance) and **47 tok/s** on
-  code; open-ended prose falls back to the 33 tok/s batch-1 path.
-* **Not yet:** DFlash-2 assistant drafter port (the path to 250–300 tok/s on
-  general prompts), vision encoder (Stage 4), HTTP server, tool-call parsing
-  beyond the text template.
+  repetitive/loop text.
+* **Stage 4** — **DFlash-2 INT4 assistant speculative decode + HTTP server**:
+  5-layer block-16 drafter in hand-written PTX (`dflash.py`,
+  `dflash_kernels.py`) with target tap capture, ring KV cache, W4A8 tensor-core
+  linears (exact W4A16 fallback), split+merge top-16 selector; 16-token MMA
+  target verify (`verify_dflash`/`greedy_dflash`) with fused norm/quant,
+  qk-norm+RoPE+KV and split-K kernels. `serve_muse.py` exposes `/v1/chat/completions`,
+  `/v1/completions`, `/health`, `/v1/models` and a small browser UI on port 8080.
+* **Not yet:** vision encoder (shard 4 of the target checkpoint is unused),
+  tool-call parsing beyond the text template, streaming responses, multi-user
+  batching.
+
+## Restart from scratch (fresh machine / fresh clone, no prior context)
+
+Everything needed to rebuild and serve the model is in this directory
+(hand-written PTX kernels, engine, server, tests, docs); only the model
+weights are downloaded — they are not committed to git. A fresh session can
+follow these steps as-is.
+
+### Requirements
+
+* Linux x86-64, NVIDIA **RTX 3090 (SM86, 24 GB)** or another SM80+ Ampere GPU
+  with enough VRAM. At `--max-seq 8192` with DFlash loaded the engine uses
+  ~16.5 GB VRAM (~7.3 GB free on a 24 GB card).
+* NVIDIA driver exposing `libcuda` (tested: driver 535.309.01 / CUDA 12.2).
+  **No CUDA toolkit and no PyTorch are needed** — PTX is JIT-compiled by the
+  driver (`./build_cubin.sh` is optional and needs `ptxas`).
+* Python 3.10+ with pip. Disk: ~16.2 GB weights (14.36 GB target shards 1–3 +
+  1.75 GB assistant + tokenizer/config) and room for the Hugging Face download
+  cache — allow ~35 GB free.
+* Free the GPU first if another server is running (e.g. `pkill -x llama-server`).
+
+### 1. Install Python dependencies
+
+```bash
+cd silicon-llm/variants/muse-glimmer-1.5-30b-rtx3090-ptx
+pip install -r requirements.txt        # numpy, tokenizers, huggingface_hub
+```
+
+### 2. Download weights
+
+```bash
+scripts/download_model.sh
+# target    -> /root/muse-int4            (shards 1-3 of 4, tokenizer, config, index, quant specs)
+# assistant -> /root/muse-int4-assistant  (model.safetensors, config)
+```
+
+* Custom directories: `scripts/download_model.sh /path/to/muse-int4 /path/to/assistant`,
+  then export `MUSE_INT4_DIR` / `MUSE_ASSISTANT_DIR` before running the engine.
+* Target shard 4 (`model-00004-of-00004.safetensors`, 1.66 GB) contains only
+  vision tensors and is intentionally skipped.
+* `SKIP_ASSISTANT=1 scripts/download_model.sh` downloads only the target
+  model (the engine then starts with DFlash disabled and the Stage 3 suffix
+  drafter still works).
+* If Hugging Face requires authentication, `export HF_TOKEN=...` first.
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `MUSE_INT4_DIR` | `/root/muse-int4` | target checkpoint dir (`model.safetensors.index.json`, shards, `tokenizer.json`) |
+| `MUSE_ASSISTANT_DIR` | `/root/muse-int4-assistant` | DFlash-2 assistant dir (`model.safetensors`); auto-enabled when present |
+| `MUSE_DFLASH_A16` | unset | set `1` to force exact W4A16 draft linears instead of the default W4A8 |
+| `MUSE_INT4_CUBIN` | unset | optional precompiled SASS (`./build_cubin.sh`) |
+
+### 3. Start the server (port 8080) and open the UI
+
+```bash
+scripts/serve.sh
+# = serve_muse.py --host 127.0.0.1 --port 8080 --max-seq 8192 --reasoning-effort low
+# stops any previous serve_muse.py, waits for /health, logs to /tmp/muse_server.log
+# optional args: scripts/serve.sh [PORT] [MAX_SEQ] [REASONING_EFFORT]
+curl -s http://127.0.0.1:8080/health
+# {"status": "ok", "engine": "silicon-llm-ptx", "model": "muse-glimmer-1.5", "draft": true, ...}
+```
+
+From your laptop, forward the port over SSH and open `http://localhost:8080`:
+
+```bash
+ssh -N -L 8080:127.0.0.1:8080 <user>@<gpu-host> -p <ssh-port>
+```
+
+(`scripts/serve.sh` backgrounds the process with `setsid nohup`; log:
+`/tmp/muse_server.log`, override with `LOG=...`. Use `pkill -f '[s]erve_muse.py'`
+to stop it.)
+
+### 4. Verify
+
+```bash
+# raw completion through the server (greedy, DFlash default)
+curl -s http://127.0.0.1:8080/v1/completions -H 'Content-Type: application/json' \
+  -d '{"prompt":"Q: What is 17 * 23?\nA: ","max_tokens":96,"temperature":0}'
+# CLI (chat + DFlash)
+python3 run_muse.py --chat --prompt "What is the capital of France?" \
+    --reasoning-effort low --max-new 64 --dflash
+
+# CPU-only loader test (synthetic checkpoint, no GPU/weights needed)
+python3 test_loader_offline.py
+
+# GPU kernel unit tests (synthetic data, no weights needed)
+for t in test_int4_gemv.py test_kernels.py test_prefill_kernels.py \
+         test_mma_prefill.py test_splitk_attn.py test_dflash_kernels.py \
+         test_fused_target.py; do python3 "$t" || break; done
+
+# Full Stage 4 benchmark + greedy correctness check (GPU + weights)
+python3 validate_stage4.py
+```
+
+`validate_stage1.py` and `validate_stage2.py` additionally expect llama.cpp
+greedy reference JSONs in `/root/museref/p1..p4.json` (optional, not shipped);
+`validate_stage3.py` and `validate_stage4.py` are self-contained with weights.
 
 ## Results (single RTX 3090, driver 535.309.01, CUDA 12.2, 220 W cap)
 
@@ -138,7 +247,7 @@ MUSE_INT4_CUBIN=$PWD/muse_int4_sm86.cubin python3 test_int4_gemv.py
 | `test_int4_gemv.py` | Kernel correctness tests vs dequantized fp32 reference |
 | `bench_int4_gemv.py` | Real-shape bandwidth benchmark and decode projection |
 | `build_cubin.sh` | `ptxas -arch=sm_86` build of `muse_int4_sm86.cubin` |
-| `requirements.txt` | Runtime dependency (numpy) |
+| `requirements.txt` | Runtime dependencies (numpy, tokenizers; huggingface_hub for `scripts/download_model.sh`) |
 | `docs/ARCHITECTURE.md` | Layout math, kernel mapping, measured roofline, roadmap |
 
 ## Limitations (Stage 0)
@@ -414,10 +523,12 @@ floor.
 
 ---
 
-# HTTP server (Stage 3)
+# HTTP server (Stage 3; Stage 4 adds DFlash + raw completions)
 
-`serve_muse.py` wraps the Stage 3 engine (MMA prefill + suffix-draft spec) in
-a small OpenAI-compatible server with a browser chat page:
+`serve_muse.py` wraps the engine (MMA prefill + suffix/DFlash speculative
+spec) in a small OpenAI-compatible server with a browser chat page. For the
+current Stage 4 startup flow use `scripts/serve.sh` (see "Restart from
+scratch" at the top of this README):
 
 ```bash
 # stop llama-server first (it owns 21 GB VRAM); the engine uses ~14.6 GB at 8192 ctx
@@ -511,7 +622,8 @@ False` and the Stage 3 suffix drafter/verify path still works.
   the target (`use_a8=True` default) with INT4 weights, which halves draft
   GEMM time on the power-capped card. Set `MUSE_DFLASH_A16=1` to force the
   exact BF16 W4A16 kernels (`w4a16_mma16_c*`); both paths share the same
-  conv/attention/selector code.
+  conv/attention/selector code. The target shards and assistant are read by
+  a raw numpy safetensors reader (no torch/safetensors runtime dependency).
 - **Target verification**: `Engine.verify_dflash(tokens16, pos0, taps)`
   runs a 16-token INT8 MMA batch (`q4gemm_mma16_c128`, split-K on small-N
   layers, fused norm+quant / qk-norm+RoPE+KV kernels), captures taps and
@@ -577,8 +689,12 @@ creative prose much).
   `post_add_pre_quant_part3`, fused target kernels
 - `muse_model.py`: `DFlash` loading, tap capture, `verify_dflash`,
   `greedy_dflash`, fused verify/prefill loop
-- `serve_muse.py` / `run_muse.py`: DFlash default in greedy/spec modes
-- `test_dflash_kernels.py`, `test_fused_target.py`, `validate_stage4.py`
+- `serve_muse.py` / `run_muse.py`: DFlash default in greedy/spec modes;
+  `/v1/chat/completions` + `/v1/completions` + `/health` + browser UI
+- `scripts/download_model.sh`: fetch target shards 1–3 + DFlash-2 assistant
+- `scripts/serve.sh`: restart server on port 8080, wait for `/health`
+- `test_dflash_kernels.py`, `test_fused_target.py`, `test_loader_offline.py`,
+  `validate_stage4.py`
 - `benchmarks/muse-glimmer-1.5-30b-rtx3090-ptx-stage4.md`
 
 Quick CLI checks:

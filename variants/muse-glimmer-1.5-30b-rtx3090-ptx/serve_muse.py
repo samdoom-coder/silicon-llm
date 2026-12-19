@@ -8,8 +8,11 @@ Endpoints:
   GET  /health
   GET  /v1/models
   POST /v1/chat/completions   OpenAI-style (messages, max_tokens, temperature,
-                              reasoning_effort); greedy + suffix speculation
-                              when temperature == 0, host sampling otherwise
+                              reasoning_effort); greedy uses DFlash-2
+                              speculation when assistant weights are loaded
+                              (suffix fallback otherwise), host sampling for
+                              temperature > 0
+  POST /v1/completions        raw prompt completion (no chat template)
 
 Single-request server (generation serialized by a lock). Greedy decoding
 (--temperature 0) uses Engine.greedy_dflash (5-layer INT4 assistant drafter,
