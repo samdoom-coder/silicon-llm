@@ -147,3 +147,80 @@ drafter from the host; acceptance-rate tuning per prompt class.
 - [x] variant directory + README + docs + benchmark note + CI entry
 - [x] kernel sources + tests + benchmark script + crate-free build script
 - [ ] Stage 1: full model host, validation vs reference, results table
+
+
+---
+
+# Stage 1 — text-only engine implementation notes
+
+## Forward pass and kernel schedule (per token, per layer)
+
+```
+x = embed_norm(embed_q4[token])                    plain RMSNorm (no scale, eps 1e-5)
+for each of 52 layers:
+  rmsnorm_w_quant(x, in_norm, h) -> h_q8          fused centered norm (1+w, eps 1e-5) + INT8 quant
+  qkvg = q4gemv_v2(q|k|v|gate rows, h_q8)         one 8704-row GEMV -> q[4096] k[256] v[256] gate[4096]
+  qknorm(q, k): q *= 3.87, k *= 1                 per-head no-scale RMSNorm(eps 1e-5), head_dim 128
+  rope_hs(q, k, pos)                              sliding layers only; rotate_half with theta 5e5
+  kv_copy(k, v -> cache)                          ring slot pos%2048 (SWA) or linear slot pos (global)
+  attn(q, kc, vc, n, 32Q/2KV, 1/sqrt(128))        online-softmax GQA, fp32
+  sigmoid_mul_quant8(attn, gate) -> a_q8          attn * sigmoid(gate), fused INT8 quant
+  o = q4gemv_v2(o_proj, a_q8)
+  post_add_pre(o, post_attn_norm, x, pre_ffn_norm, h)   x += rmsnorm(o, 1e-8)*(1+w); h = rmsnorm(x,1e-5)*(1+w)
+  quant8(h) -> h_q8
+  gu = q4gemv_v2(mlp gate|up rows, h_q8)          one 39936-row GEMV
+  silu_mul_quant8(gu_gate, gu_up) -> m_q8         silu(gate)*up, fused INT8 quant
+  o = q4gemv_v2(mlp_down, m_q8)
+  post_norm_add(o, post_ffn_norm, x)              x += rmsnorm(o, 1e-8)*(1+w)
+x = rmsnorm_w(x, final_norm, 1e-5) ; quant8(x) ; logits = q4gemv_v2(lm_head, x_q8)
+greedy: argmax_softcap_part (64 blocks) + argmax_softcap_final -> 4-byte readback
+```
+
+Total: 52 layers × ~14 kernel launches + final ≈ 720 launches/token (down from
+1083 in the first working version). All GEMV weights are concatenated at load:
+`q|k|v|attn_gate` [8704, 6656] and `mlp gate|up` [39936, 6656].
+
+## Why `q4gemv_v2` matters under the power cap
+
+The container enforces 220 W (default 350 W). During a mixed 52-layer loop the
+SM clock settles at ~0.7–1.1 GHz, so the dequant/dp4a/shuffle instruction count
+of the GEMV matters, not just bandwidth. v1 did a 5-shuffle warp reduction for
+every 256-weight group. v2 keeps a per-lane fp32 accumulator
+`acc += float(dot_lane) * scale_g` (scale is uniform across lanes in a group)
+and a lane-0 accumulator for the `scale_g * offset_g * xsum_g` term, then does
+**one** warp reduction per row. Measured on 39936×6656: 0.201 → 0.161 ms
+(unthrottled) and **0.399 → 0.222 ms** after sustained load (throttled).
+
+Other measured pieces (short context): GEMV per layer ≈ qkvg 0.06 ms + o ~0.04
+ms + mlpg 0.22 ms + down ~0.13 ms (throttled); ~10 small kernels ≈ 4–5 ms/token;
+attention ≈ 0.04 ms/layer at n=60. Token time ≈ 29.4 ms → 34 tok/s.
+
+Attention scaling (single block per head, fp32 KV): n=64 0.05 ms, n=256 0.17
+ms, n=1024 0.64 ms, n=2048 1.27 ms, n=4096 3.40 ms per layer — this is the next
+bottleneck for long context, addressed in Stage 2 by parallel/flash-style
+attention (and optionally INT4 global KV per the spec).
+
+## Memory layout
+
+* Weights: 14.36 GB canonical fractional_q4 (13.67 GB GEMV modules + 0.69 GB
+  embedding table); 0.2 MB norms (bf16 loaded → fp32; centered norms get
+  `1 + w` folded at load).
+* KV cache: fp32, 39 SWA layers × 2048 slots × 256 floats × 2 (K,V) = 156 MB +
+  13 global layers × max_seq × 256 × 2 × 4 B (0.87 GB at max_seq=32768).
+* Engine buffers < 5 MB (logits 808 KB, xq 19.5 KB, etc.).
+* Measured VRAM: 14.1 GiB used at max_seq=4096; 15.2 GiB at max_seq=32768
+  (24 GB card leaves ~9 GB free).
+
+## Stage 2+ roadmap (updated)
+
+- [ ] Stage 2: batched INT8 `mma.sync.aligned.m16n8k32` GEMM prefill (current
+      prefill is the same batch-1 kernels as decode, 33–36 tok/s).
+- [ ] Attention: parallel over context (split-K/flash style), share KV loads
+      across the 16 GQA query heads, optional INT4 global KV (group 32) and
+      fp16 SWA; target < 0.2 ms/layer at 2K and usable 32K context.
+- [ ] Remove remaining per-layer launches: fuse `post_add_pre` + `quant8`,
+      `post_norm_add` + next `rmsnorm_w_quant`, qknorm + rope (≈650 → ≈450).
+- [ ] Stage 3/4: DFlash-2 drafter integration (speculative decode; the biggest
+      end-to-end speed lever — llama.cpp currently gets 2.2×–4× from it) and
+      the ViT-G/14 vision encoder.
+- [ ] Optional HTTP server reusing the same template/tool format as llama.cpp.

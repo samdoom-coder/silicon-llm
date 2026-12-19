@@ -12,9 +12,9 @@ NASM/AVX on the CPU side, with small hosts that own the launch loop.
 
 Eight variants: seven working **Tesla T4 (SM75)** engines — **Qwen3-0.6B**,
 **1.7B**, **4B-Instruct**, **8B Q8_0 GGUF**, **Qwen3.5-4B (text-only)**,
-**SmolLM3-3B**, and **Mistral-7B-Instruct** — plus a **Stage 0 RTX 3090
-(SM86)** prototype for **Muse Glimmer 1.5 30B INT4** (hand-written PTX
-INT4×INT8 GEMV kernel, benchmarked at 644 GB/s effective).
+**SmolLM3-3B**, and **Mistral-7B-Instruct** — plus a **Stage 1 RTX 3090
+(SM86)** text-only engine for **Muse Glimmer 1.5 30B INT4** (hand-written PTX
+INT4×INT8 kernels, 34 tok/s greedy decode).
 
 ## Variants
 
@@ -27,7 +27,7 @@ INT4×INT8 GEMV kernel, benchmarked at 644 GB/s effective).
 | [`qwen3.5-4b-t4-ptx`](variants/qwen3.5-4b-t4-ptx/) | Qwen3.5-4B (text) | Tesla T4, PTX → SM75 SASS | **working** | 41.5 tok/s decode, 5.0 GB |
 | [`smollm3-3b-t4-ptx`](variants/smollm3-3b-t4-ptx/) | SmolLM3-3B | Tesla T4, PTX → SM75 SASS | **working** | 57.3 tok/s decode, 3.8 GB |
 | [`mistral-7b-t4-ptx`](variants/mistral-7b-t4-ptx/) | Mistral-7B-Instruct-v0.3 | Tesla T4, PTX → SM75 SASS | **working** | 27.9 tok/s decode, 8.6 GB |
-| [`muse-glimmer-1.5-30b-rtx3090-ptx`](variants/muse-glimmer-1.5-30b-rtx3090-ptx/) | Muse Glimmer 1.5 30B INT4 | RTX 3090, PTX → SM86 SASS | **stage 0** (GEMV kernel) | 644 GB/s effective, projects 47 tok/s no-draft |
+| [`muse-glimmer-1.5-30b-rtx3090-ptx`](variants/muse-glimmer-1.5-30b-rtx3090-ptx/) | Muse Glimmer 1.5 30B INT4 | RTX 3090, PTX → SM86 SASS | **stage 1** (text decode) | 34 tok/s greedy (llama.cpp Q4_K no-draft 25.3 on same capped card) |
 
 More variants (other NVIDIA generations, other models) are underway.
 See [`docs/ADDING_A_VARIANT.md`](docs/ADDING_A_VARIANT.md) if you want to add
