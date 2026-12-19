@@ -9,7 +9,7 @@ inference across GPUs and CPUs.
 ![status](https://img.shields.io/badge/status-stage%200%20(GEMV%20kernel)-yellow)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
-**Stages 0 + 1.** Hand-written PTX kernels for the canonical
+**Stages 0–2.** Hand-written PTX kernels for the canonical
 **fractional_q4 / INT8 activation** weight layout of
 [`meta-models/Muse-Glimmer-1.5-30B-INT4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4),
 with a NumPy reference test harness and a bandwidth benchmark over the real
@@ -25,8 +25,15 @@ linear-module shapes of the 30B model.
   RTX 3090 (llama.cpp Q4_K no-draft measured 25.3 tok/s on the same box —
   **1.34×** faster raw decode; the GGUF drafter-based 56 tok/s is a separate
   speculative layer that Stage 3/4 can stack on top).
-* **Not yet:** batched prefill (Stage 2), vision encoder (Stage 4), DFlash
-  drafter, HTTP server, tool-call parsing beyond the text template.
+* **Stage 2** — **batched prefill**: a dp4a INT4×INT8 tiled GEMM
+  (`q4gemm_gs256_t8/t16`) plus batched norms/rope/qk-norm and a barrier-free
+  warp-per-query attention kernel. 1024-token prompt prefill runs at
+  **110 tok/s** (tb=8) vs 33–36 tok/s token-by-token (**3.2×**), and prefill
+  logits are bit-identical to the batch-1 path (rel diff 0.0). Decode stays
+  ~33–34 tok/s.
+* **Not yet:** INT8 tensor-core (`mma`) GEMM for prefill, vision encoder
+  (Stage 4), DFlash drafter / speculative decoding, HTTP server, tool-call
+  parsing beyond the text template.
 
 ## Results (single RTX 3090, driver 535.309.01, CUDA 12.2, 220 W cap)
 
@@ -247,3 +254,75 @@ the language-model shards 1–3 plus `model.safetensors.index.json`,
 * Sampling (temperature/top-k/top-p/min-p) runs on the host from the 808 KB
   logits copy; greedy uses the fully-GPU softcap+argmax path.
 * No vision encoder, no DFlash drafter, no HTTP server yet.
+
+
+---
+
+# Stage 2 — batched prefill
+
+The decode path is unchanged (batch-1, `q4gemv_v2`), but prompts are now
+embedded and run through the model in **128-token chunks** with batched
+kernels:
+
+| Stage 2 kernel | Purpose |
+|---|---|
+| `quant8_rows_perm` | per-row dynamic INT8 quant; 256-group layout is permuted to `(x0,x2,x4,x6),(x1,x3,x5,x7)` words per lane so GEMM can use one 64-bit activation load + two `dp4a` |
+| `rmsnorm_w_quant_rows` | centered/weighted RMSNorm + fused permuted quant for T rows |
+| `embed_norm_rows` | gather q4 embedding rows for T token ids + plain RMSNorm |
+| `qknorm_rows`, `rope_rows` | per-head qk-norm / RoPE over `[T, stride, heads, hd]` |
+| `kv_copy_rows` | store chunk K/V at linear absolute positions `pos0+t` |
+| **`attn_warp_prefill`** | barrier-free attention: one warp per (query token, query head), 4 head-dims per lane, `v4` loads, warp `shfl` reductions only (no shared memory / `bar.sync`), grid `(ceil(T/4), 32)` |
+| `sigmoid_mul_strided`, `silu_mul_split` | gated-attn and SwiGLU producers over strided row buffers |
+| `post_add_pre_rows`, `post_norm_add_rows` | post-norm/residual/pre-norm kernels for T rows |
+| **`q4gemm_gs256_t8` / `_t16`** | fractional_q4 × INT8 GEMM: warp per output row × token tile (8 or 16 tokens), weight nibbles loaded once per group and reused across the tile; `dp4a.s32.s32`, fp16 scale/offset per 256-group |
+
+The same `attn_warp_prefill` kernel is also used for decode (`T=1`,
+`attn_warp_decode`, 32 blocks × 1 warp), so prefill and batch-1 share one fp32
+reduction order: **prefill logits == batch-1 logits exactly (max rel diff
+0.0)** on all validation prompts. KV caches are linear `max_seq` buffers for
+all 52 layers (sliding layers read the last 2048 via pointer offset), which
+avoids ring-buffer wrap hazards inside a multi-token chunk.
+
+## Stage 2 results (RTX 3090, 220 W cap)
+
+| Metric | Result |
+|---|---:|
+| **Prefill, 1024 tokens, tb=8** | **110.2 tok/s** (9.29 s) |
+| Prefill, 1024 tokens, tb=16 | 77.5 tok/s |
+| Prefill, batch-1 (Stage 1) | 33–36 tok/s → **3.2×** |
+| Short prompts (6–16 tok) | 86–160 ms (70–101 tok/s; Tpad rounding) |
+| llama.cpp GGUF Q4_K reference (3843-token prompt) | 900 tok/s |
+| Decode (greedy, short ctx) | 32.7–34 tok/s |
+| VRAM at `max_seq=32768` (linear KV) | 17,493 MiB used / 6,767 MiB free |
+| `attn_warp_prefill` T=128 @ pos0=900 | **1.08 ms/layer** (old block kernel 60.6 ms) |
+| `attn_warp_decode` n=61 / 513 / 2048 | 0.038 / 0.258 / 1.00 ms/layer |
+| `q4gemm_t8` per layer (128 tok) | qkv 2.40 + o 1.04 + gate/up 9.26 + down 8.91 ≈ 21.6 ms |
+
+Validation (`python3 validate_stage2.py`): prefill vs batch-1 logits rel diff
+**0.0**, top-1 identical on all four prompts. Against the llama.cpp greedy
+references: `The capital of France is` **48/48**, `Q: What is 17 * 23?\nA: `
+**48/48**, fibonacci 2/48, lighthouse keeper 8/48 (near-tie flips from the
+warp-attention fp32 reduction order; residual logprob deltas 0.01–0.2 nats,
+same magnitude as the Stage 1 GGUF-vs-canonical differences).
+
+## Using Stage 2
+
+`run_muse.py` automatically uses `Engine.prefill()` for the prompt:
+
+```bash
+python3 run_muse.py --prompt "..." --max-new 64            # prefilled in 128-chunks
+python3 run_muse.py --chat --prompt "..." --reasoning-effort low --max-new 128
+python3 validate_stage2.py                                 # needs /root/museref refs
+python3 test_prefill_kernels.py                            # kernel unit tests
+```
+
+## Stage 2 limitations / next
+
+* GEMM is CUDA-core `dp4a`; INT8 tensor-core `mma.sync.m16n8k32` could give
+  another ~2–3× prefill (llama.cpp reaches ~900 tok/s vs our 110).
+* Prefill attention reads KV per (head, query) warp from L2 — fine at 1K
+  context (~1 ms/layer) but grows linearly; split-context/flash style needed
+  for very long prompts, and INT4 global-layer KV per the spec is not applied.
+* Speculative decoding (DFlash-2 drafter) is still the big end-to-end decode
+  lever; the batched GEMM here is also the prerequisite for multi-token
+  verification passes.

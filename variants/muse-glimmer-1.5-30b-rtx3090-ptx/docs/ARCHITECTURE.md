@@ -224,3 +224,87 @@ attention (and optionally INT4 global KV per the spec).
       end-to-end speed lever — llama.cpp currently gets 2.2×–4× from it) and
       the ViT-G/14 vision encoder.
 - [ ] Optional HTTP server reusing the same template/tool format as llama.cpp.
+
+
+---
+
+# Stage 2 — batched prefill implementation notes
+
+## Chunked forward (`Engine.prefill`, chunk=128, tb=8)
+
+Workspace (zeroed once with `cuMemsetD8`): x/h [128, 6656] fp32, qkvg
+[128, 8704] fp32, attn/gated [128, 4096], o [128, 6656], gu [128, 39936],
+mlp [128, 19968], xq2 [128, 19968] int8 (permuted), xs [128, 78] int32, xsc
+[128] fp32, tok [128] u32 — ~53 MB. T is padded to `Tpad = ceil(T/tb)*tb`
+with token 0 (padded rows never affect real rows in norms/GEMMs; attention
+processes only real T tokens).
+
+Per layer:
+```
+rmsnorm_w_quant_rows(x -> htmp, xq2, xs, xsc)         [Tpad]
+q4gemm_t8(qkvg -> Q|K|V|gate)                          [Tpad]
+qknorm_rows(Q, K) ; rope_rows(Q, K) if local
+kv_copy_rows(K, V -> linear caches at pos0..pos0+T-1)  [T real]
+attn_warp_prefill(Q -> attn)                           [T real]
+sigmoid_mul_strided(attn, gate -> gated)               [Tpad]
+quant8_rows_perm(gated -> xq2,xs,xsc)                  [Tpad]
+q4gemm_t8(o_proj -> o) ; post_add_pre_rows(o, x -> x, h)
+quant8_rows_perm(h) ; q4gemm_t8(mlp gate|up -> gu)
+silu_mul_split(gu -> mlp) ; quant8_rows_perm(mlp)
+q4gemm_t8(mlp_down -> o) ; post_norm_add_rows(o, x)
+```
+Then final weighted RMSNorm + `quant8` + `q4gemv_v2(lm_head)` on the last
+real row only.
+
+## Attention rewrite
+
+Old `attn_prefill`: grid 32 (query heads), each block walked T queries × n
+tokens serially with two `bar.sync` per KV token — only 32 blocks on 82 SMs
+and latency-bound (36–60 ms/layer at pos0 512–900 for T=128).
+
+New `attn_warp_prefill`: one warp per (query token, query head); block = 4
+warps (4 consecutive queries), grid = `(ceil(T/4), 32)`. Each lane owns 4
+head-dim elements, loads K/V with `ld.global.v4.f32`, reduces the 128-wide
+dot with 5 `shfl.sync.down` + one `shfl.idx` broadcast (no shared memory,
+no barriers). Online softmax state (m, l) and 4 accumulators are per-lane
+registers. Thousands of independent warps hide L2 latency: 0.09 ms/layer at
+pos0=0, 0.65 ms at pos0=512, 1.08 ms at pos0=900 (T=128).
+
+The decode path now calls the same kernel with T=1 and block=32
+(`attn_warp_decode`), guaranteeing bit-identical numerics between prefill
+and batch-1 (verified: rel diff 0.0) and speeding up long-context decode
+(0.038 ms/layer at n=61, 0.258 at n=513, 1.00 at n=2048).
+
+## `q4gemm_gs256_t8/t16` notes
+
+- Grid `(ceil(M/8), Tpad/tb)`, block 256 (8 warps); warp = one output row
+  for `tb` tokens. Per 256-weight group: one u32 weight load (8 nibbles),
+  `and`/`shr` split to even/odd int8 words, one fp16 scale load, then for
+  each token: one `ld.global.v2.u32` of permuted activations + two
+  `dp4a.s32.s32` into a per-lane fp32 accumulator `acc += dot*scale`.
+  Offset term `scale*offset*xsum` is accumulated by lanes `lane < tb`
+  (each lane handles one token's xsum stream) and folded in at the end via
+  `shfl.idx`; one 5-step warp reduction per (token, row).
+- `tb=8` beats `tb=16` on this card (21.6 vs 31.7 ms/layer for T=128):
+  fewer registers → higher occupancy; tb=8 still amortizes each weight load
+  across 8 tokens (weights 13.67 GB × 16 token-tiles per 128 tokens).
+- Achieved ~6.4 TFLOP/s effective under the 220 W cap; INT8 tensor-core
+  `mma.sync.aligned.m16n8k32` is the next big prefill step (~2–3×).
+
+## Stage 2 validation summary
+
+- `test_prefill_kernels.py`: all 13 Stage 2 kernels vs float64 NumPy refs,
+  rel err 7e-8…2e-7 (attn_prefill/attn_warp standalone vs reference 4e-7;
+  q4gemm t8/t16 7e-8…1.5e-7 using the kernel's quantized activations).
+- `validate_stage2.py`: prefill vs batch-1 logits = 0.0 rel diff, top-1
+  identical; vs llama.cpp greedy: p1 48/48, p4 48/48, p2 2/48, p3 8/48.
+- Prefill 1024 tok: 110.2 tok/s (tb=8), 77.5 tok/s (tb=16).
+- `max_seq=32768` (linear KV for all 52 layers): 17.5 GiB VRAM used.
+
+## Remaining roadmap
+
+- [ ] INT8 tensor-core GEMM prefill (`mma.sync.m16n8k32`), target 300+ tok/s
+- [ ] Flash-style split-context attention for very long prompts; INT4 global KV
+- [ ] DFlash-2 drafter / speculative decoding (needs multi-token verify; now
+      possible with the batched kernels)
+- [ ] Vision encoder (ViT-G/14) + HTTP server

@@ -22,7 +22,8 @@ import ctypes
 
 import numpy as np
 
-from int4_ptx import PTX_SRC as PTX_Q4, GPU, _check
+from int4_ptx import PTX_SRC as PTX_Q4, GPU, _check, _init_libcu
+from prefill_kernels import PTX_STAGE2
 
 LOG2E_HEX = "0f3FB8AA3B"  # 1.4426950408889634
 
@@ -1582,7 +1583,7 @@ PTX_EXTRA = "".join(
     )
 )
 
-PTX_ALL = PTX_Q4 + PTX_EXTRA
+PTX_ALL = PTX_Q4 + PTX_EXTRA + PTX_STAGE2
 
 
 def ptr_add(p, nbytes):
@@ -1667,3 +1668,105 @@ class MuseGPU(GPU):
         self.launch("argmax_softcap_part", [Logits, Scratch, ctypes.c_uint32(N),
                                             ctypes.c_float(mult), ctypes.c_float(cap)], G, 256)
         self.launch("argmax_softcap_final", [Scratch, Out, ctypes.c_uint32(G)], 1, 32)
+
+    # ---- Stage 2 prefill kernels ----------------------------------------
+    def memset0(self, dst, nbytes):
+        lib = _init_libcu()
+        try:
+            f = lib.cuMemsetD8_v2
+        except AttributeError:
+            f = lib.cuMemsetD8
+        f.argtypes = [ctypes.c_void_p, ctypes.c_ubyte, ctypes.c_size_t]
+        f.restype = ctypes.c_int
+        _check(f(dst, 0, nbytes))
+
+    def launch2(self, name, args, gx, gy, block):
+        fn = self.func(name)
+        holders = []
+        ptrs = (ctypes.c_void_p * len(args))()
+        for i, a in enumerate(args):
+            holders.append(a)
+            ptrs[i] = ctypes.cast(ctypes.byref(a), ctypes.c_void_p)
+        lib = _init_libcu()
+        _check(lib.cuLaunchKernel(fn, gx, gy, 1, block, 1, 1, 0, None, ptrs, None))
+
+    def quant8_rows_perm(self, X, XQ, XS, XSC, T, K):
+        self.launch("quant8_rows_perm", [X, XQ, XS, XSC, ctypes.c_uint32(T),
+                                         ctypes.c_uint32(K)], T, 256)
+
+    def rmsnorm_w_quant_rows(self, X, W, Tmp, XQ, XS, XSC, T, N, eps):
+        self.launch("rmsnorm_w_quant_rows", [X, W, Tmp, XQ, XS, XSC, ctypes.c_uint32(T),
+                                             ctypes.c_uint32(N), ctypes.c_float(eps)], T, 256)
+
+    def embed_norm_rows(self, W, S, O, Tok, Y, T, K, eps):
+        self.launch("embed_norm_rows", [W, S, O, Tok, Y, ctypes.c_uint32(T),
+                                        ctypes.c_uint32(K), ctypes.c_float(eps)], T, 256)
+
+    def qknorm_rows(self, Q, K, qh, hd, stride, qscale, eps, T):
+        self.launch2("qknorm_rows", [Q, K, ctypes.c_uint32(qh), ctypes.c_uint32(hd),
+                                     ctypes.c_uint32(stride), ctypes.c_float(qscale),
+                                     ctypes.c_float(eps)], qh + 2, T, 32)
+
+    def rope_rows(self, Q, K, cosT, sinT, pos0, stride, qh, hd, T):
+        self.launch2("rope_rows", [Q, K, cosT, sinT, ctypes.c_uint32(pos0),
+                                   ctypes.c_uint32(stride), ctypes.c_uint32(qh),
+                                   ctypes.c_uint32(hd)], qh + 2, T, hd // 2)
+
+    def kv_copy_rows(self, Ks, Vs, Kd, Vd, pos0, T, stride):
+        self.launch("kv_copy_rows", [Ks, Vs, Kd, Vd, ctypes.c_uint32(pos0),
+                                     ctypes.c_uint32(stride)], T, 256)
+
+    def attn_prefill(self, Q, Kc, Vc, Out, pos0, T, qstr, hd, kvg, nkv,
+                     scale, local, win, outstr):
+        self.launch("attn_prefill", [Q, Kc, Vc, Out, ctypes.c_uint32(pos0),
+                                     ctypes.c_uint32(T), ctypes.c_uint32(qstr),
+                                     ctypes.c_uint32(hd), ctypes.c_uint32(kvg),
+                                     ctypes.c_uint32(nkv), ctypes.c_float(scale),
+                                     ctypes.c_uint32(1 if local else 0),
+                                     ctypes.c_uint32(win), ctypes.c_uint32(outstr)], 32, hd)
+
+    def sigmoid_mul_strided(self, A, G, O, N, T, Str):
+        self.launch2("sigmoid_mul_strided", [A, G, O, ctypes.c_uint32(N),
+                                             ctypes.c_uint32(T), ctypes.c_uint32(Str)],
+                     (N + 255) // 256, T, 256)
+
+    def silu_mul_split(self, G, O, N, T, Str):
+        self.launch2("silu_mul_split", [G, O, ctypes.c_uint32(N),
+                                        ctypes.c_uint32(T), ctypes.c_uint32(Str)],
+                     (N + 255) // 256, T, 256)
+
+    def post_add_pre_rows(self, R, Wpost, X, Wpre, H, T, N, eps_post, eps_pre):
+        self.launch("post_add_pre_rows", [R, Wpost, X, Wpre, H, ctypes.c_uint32(T),
+                                          ctypes.c_uint32(N), ctypes.c_float(eps_post),
+                                          ctypes.c_float(eps_pre)], T, 256)
+
+    def post_norm_add_rows(self, R, W, X, T, N, eps):
+        self.launch("post_norm_add_rows", [R, W, X, ctypes.c_uint32(T),
+                                           ctypes.c_uint32(N), ctypes.c_float(eps)], T, 256)
+
+    def q4gemm(self, W, S, O, XQ2, XS, XSC, Y, M, K, Tpad, tb=16):
+        self.launch2(f"q4gemm_gs256_t{tb}", [W, S, O, XQ2, XS, XSC, Y,
+                                             ctypes.c_uint32(M), ctypes.c_uint32(K)],
+                     (M + 7) // 8, Tpad // tb, 256)
+
+    def attn_warp_prefill(self, Q, Kc, Vc, Out, pos0, T, qstr, outstr, hd,
+                          kvg, nkv, scale, local, win):
+        self.launch2("attn_warp_prefill", [Q, Kc, Vc, Out, ctypes.c_uint32(pos0),
+                                           ctypes.c_uint32(T), ctypes.c_uint32(qstr),
+                                           ctypes.c_uint32(outstr), ctypes.c_uint32(hd),
+                                           ctypes.c_uint32(kvg), ctypes.c_uint32(nkv),
+                                           ctypes.c_float(scale),
+                                           ctypes.c_uint32(1 if local else 0),
+                                           ctypes.c_uint32(win)],
+                     (T + 3) // 4, 32, 128)
+
+    def attn_warp_decode(self, Q, Kc, Vc, Out, pos, qstr, outstr, hd, kvg,
+                         nkv, scale, local, win):
+        """T=1 launch of attn_warp_prefill: 32 blocks x 1 warp (block=32)."""
+        self.launch2("attn_warp_prefill", [Q, Kc, Vc, Out, ctypes.c_uint32(pos),
+                                           ctypes.c_uint32(1), ctypes.c_uint32(qstr),
+                                           ctypes.c_uint32(outstr), ctypes.c_uint32(hd),
+                                           ctypes.c_uint32(kvg), ctypes.c_uint32(nkv),
+                                           ctypes.c_float(scale),
+                                           ctypes.c_uint32(1 if local else 0),
+                                           ctypes.c_uint32(win)], 1, 32, 32)

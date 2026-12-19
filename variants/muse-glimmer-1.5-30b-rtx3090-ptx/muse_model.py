@@ -162,9 +162,10 @@ class Engine:
             # rows: mlp gate(19968) | mlp up(19968)
             L.mlpg = q4([p + "mlp.gate_proj", p + "mlp.up_proj"])
             L.mlp_down = q4(p + "mlp.down_proj")
-            kv_slots = SLIDING_WINDOW if L.local else self.max_seq
-            L.kc = g.alloc(kv_slots * KV_DIM * 4)
-            L.vc = g.alloc(kv_slots * KV_DIM * 4)
+            # linear absolute-position KV cache (sliding layers read only the
+            # last SLIDING_WINDOW entries via pointer offset in attn)
+            L.kc = g.alloc(self.max_seq * KV_DIM * 4)
+            L.vc = g.alloc(self.max_seq * KV_DIM * 4)
             self.layers.append(L)
             keep.clear()  # host arrays no longer needed
             if self.verbose and (i + 1) % 8 == 0:
@@ -222,15 +223,13 @@ class Engine:
             g.qknorm(qp, kp, N_Q, HEAD_DIM, QK_SCALE_FACTOR, RMS_EPS)
             if L.local:
                 g.rope(qp, kp, self.cos_tab, self.sin_tab, pos, N_Q, HEAD_DIM)
-                slot = pos % SLIDING_WINDOW
-                n_attn = min(pos + 1, SLIDING_WINDOW)
-            else:
-                slot = pos
-                n_attn = pos + 1
-            g.kv_copy(kp, vp, ptr_add(L.kc, slot * KV_DIM * 4),
-                      ptr_add(L.vc, slot * KV_DIM * 4), KV_DIM)
-            g.attn(qp, L.kc, L.vc, self.attn_out, n_attn, HEAD_DIM,
-                   N_Q // N_KV, N_KV, ATTN_SCALE)
+            g.kv_copy(kp, vp, ptr_add(L.kc, pos * KV_DIM * 4),
+                      ptr_add(L.vc, pos * KV_DIM * 4), KV_DIM)
+            # same warp attention kernel as prefill (T=1) so prefill and
+            # decode share one fp32 reduction order
+            g.attn_warp_decode(qp, L.kc, L.vc, self.attn_out, pos,
+                               QKVG_DIM, Q_DIM, HEAD_DIM, N_Q // N_KV, N_KV,
+                               ATTN_SCALE, L.local, SLIDING_WINDOW)
             g.sigmoid_mul_quant8(self.attn_out, gp, self.attn_gated, xq, xs, xsc, Q_DIM)
             g.q4gemv_v2(L.o[0], L.o[1], L.o[2], xq, xs, self.o, HIDDEN, Q_DIM, xsc)
             g.post_add_pre(self.o, L.post_attn_norm, x, L.pre_ffn_norm, h,
@@ -248,6 +247,114 @@ class Engine:
         g.q4gemv_v2(self.lm[0], self.lm[1], self.lm[2], xq, xs, self.logits,
                     VOCAB, HIDDEN, xsc)
         g.sync()
+
+    # --------------------------------------------------------------- prefill
+    def _alloc_prefill(self, tmax=128):
+        if getattr(self, "pf_tmax", 0) >= tmax:
+            return
+        g = self.g
+        self.pf_tmax = tmax
+        sizes = {
+            "pf_x": tmax * HIDDEN * 4,
+            "pf_h": tmax * HIDDEN * 4,
+            "pf_qkvg": tmax * QKVG_DIM * 4,
+            "pf_attn": tmax * Q_DIM * 4,
+            "pf_gated": tmax * Q_DIM * 4,
+            "pf_o": tmax * HIDDEN * 4,
+            "pf_gu": tmax * GU_DIM * 4,
+            "pf_mlp": tmax * INTER * 4,
+            "pf_xq2": tmax * INTER,
+            "pf_xs": tmax * (INTER // 256) * 4,
+            "pf_xsc": tmax * 4,
+            "pf_tok": tmax * 4,
+        }
+        for name, nb in sizes.items():
+            buf = g.alloc(nb)
+            g.memset0(buf, nb)
+            setattr(self, name, buf)
+
+    def _prefill_chunk(self, ids, pos0, tb=8, tmax=128):
+        """Process one chunk of <= tmax tokens with the batched kernels."""
+        g = self.g
+        T = min(len(ids), tmax)
+        Tpad = ((T + tb - 1) // tb) * tb
+        arr = np.zeros(Tpad, dtype=np.uint32)
+        arr[:T] = ids[:T]
+        g.h2d(self.pf_tok, arr)
+        x, h = self.pf_x, self.pf_h
+        qkvg, xq2, xs, xsc = self.pf_qkvg, self.pf_xq2, self.pf_xs, self.pf_xsc
+        qp = qkvg
+        kp = ptr_add(qkvg, Q_DIM * 4)
+        vp = ptr_add(qkvg, (Q_DIM + KV_DIM) * 4)
+        gp = ptr_add(qkvg, (Q_DIM + 2 * KV_DIM) * 4)
+
+        g.embed_norm_rows(self.embed[0], self.embed[1], self.embed[2],
+                          self.pf_tok, x, Tpad, HIDDEN, RMS_EPS)
+        for L in self.layers:
+            g.rmsnorm_w_quant_rows(x, L.in_norm, h, xq2, xs, xsc, Tpad, HIDDEN, RMS_EPS)
+            g.q4gemm(L.qkvg[0], L.qkvg[1], L.qkvg[2], xq2, xs, xsc, qkvg,
+                     QKVG_DIM, HIDDEN, Tpad, tb=tb)
+            g.qknorm_rows(qp, kp, N_Q, HEAD_DIM, QKVG_DIM, QK_SCALE_FACTOR,
+                          RMS_EPS, Tpad)
+            if L.local:
+                g.rope_rows(qp, kp, self.cos_tab, self.sin_tab, pos0,
+                            QKVG_DIM, N_Q, HEAD_DIM, Tpad)
+            g.kv_copy_rows(kp, vp, L.kc, L.vc, pos0, T, QKVG_DIM)
+            g.attn_warp_prefill(qp, L.kc, L.vc, self.pf_attn, pos0, T,
+                                QKVG_DIM, Q_DIM, HEAD_DIM, N_Q // N_KV, N_KV,
+                                ATTN_SCALE, L.local, SLIDING_WINDOW)
+            g.sigmoid_mul_strided(self.pf_attn, gp, self.pf_gated,
+                                  Q_DIM, Tpad, QKVG_DIM)
+            g.quant8_rows_perm(self.pf_gated, xq2, xs, xsc, Tpad, Q_DIM)
+            g.q4gemm(L.o[0], L.o[1], L.o[2], xq2, xs, xsc, self.pf_o,
+                     HIDDEN, Q_DIM, Tpad, tb=tb)
+            g.post_add_pre_rows(self.pf_o, L.post_attn_norm, x, L.pre_ffn_norm, h,
+                                Tpad, HIDDEN, POST_EPS, RMS_EPS)
+            g.quant8_rows_perm(h, xq2, xs, xsc, Tpad, HIDDEN)
+            g.q4gemm(L.mlpg[0], L.mlpg[1], L.mlpg[2], xq2, xs, xsc, self.pf_gu,
+                     GU_DIM, HIDDEN, Tpad, tb=tb)
+            g.silu_mul_split(self.pf_gu, self.pf_mlp, INTER, Tpad, GU_DIM)
+            g.quant8_rows_perm(self.pf_mlp, xq2, xs, xsc, Tpad, INTER)
+            g.q4gemm(L.mlp_down[0], L.mlp_down[1], L.mlp_down[2], xq2, xs, xsc,
+                     self.pf_o, HIDDEN, INTER, Tpad, tb=tb)
+            g.post_norm_add_rows(self.pf_o, L.post_ffn_norm, x, Tpad, HIDDEN, POST_EPS)
+        g.sync()
+
+        # final norm + lm_head for the last real token of the chunk
+        last = T - 1
+        g.rmsnorm_w(ptr_add(x, last * HIDDEN * 4), self.final_norm, self.h,
+                    HIDDEN, RMS_EPS)
+        g.quant8(self.h, self.xq, self.xs, self.xsc, HIDDEN)
+        g.q4gemv_v2(self.lm[0], self.lm[1], self.lm[2], self.xq, self.xs,
+                    self.logits, VOCAB, HIDDEN, self.xsc)
+        g.sync()
+
+    def prefill(self, tokens, pos0=0, chunk=128, tb=8, verbose=False):
+        """Batched prefill of `tokens` starting at absolute position pos0.
+
+        Fills the KV cache and leaves the logits for the last token in
+        `self.logits` (ready for next_token_fast() / final_logits() / step()).
+        """
+        tokens = [int(t) for t in tokens]
+        if not tokens:
+            raise ValueError("empty prefill")
+        if pos0 + len(tokens) > self.max_seq:
+            raise ValueError("prefill exceeds max_seq")
+        # capacity must cover chunk rows padded up to the GEMM token tile
+        self._alloc_prefill(((chunk + tb - 1) // tb) * tb)
+        t0 = time.time()
+        done = 0
+        while done < len(tokens):
+            n = min(chunk, len(tokens) - done)
+            self._prefill_chunk(tokens[done:done + n], pos0 + done, tb=tb)
+            done += n
+            if verbose:
+                print(f"  prefill {done}/{len(tokens)} tok ({done/(time.time()-t0):.1f} tok/s)",
+                      flush=True)
+        if verbose:
+            dt = time.time() - t0
+            print(f"prefill {len(tokens)} tok in {dt:.2f}s ({len(tokens)/dt:.1f} tok/s)",
+                  flush=True)
 
     # ---------------------------------------------------------------- logits
     def final_logits(self):
