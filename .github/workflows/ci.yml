@@ -183,8 +183,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install numpy
-      - run: python -m py_compile int4_ptx.py test_int4_gemv.py bench_int4_gemv.py
+      - run: pip install numpy safetensors tokenizers
+      - run: python -m py_compile int4_ptx.py kernels.py muse_model.py run_muse.py test_int4_gemv.py bench_int4_gemv.py test_kernels.py validate_stage1.py
       - name: PTX inventory
         run: |
           python - <<'PY'
@@ -192,5 +192,12 @@ jobs:
           ks = ["q4gemv_gs256"]
           miss = [k for k in ks if f".visible .entry {k}(" not in int4_ptx.PTX_SRC]
           assert not miss, miss
-          print("Muse Glimmer 1.5 30B SM86 PTX entries OK")
+          import kernels
+          ks2 = ["quant8", "rmsnorm_w", "post_norm_add", "post_add_pre", "qknorm",
+                 "rope_hs", "kv_copy", "attn", "sigmoid_mul", "silu_mul", "embed_norm",
+                 "rmsnorm_w_quant", "sigmoid_mul_quant8", "silu_mul_quant8",
+                 "argmax_softcap_part", "argmax_softcap_final", "q4gemv_gs256_pt", "q4gemv_gs256_v2"]
+          miss2 = [k for k in ks2 if f".visible .entry {k}(" not in kernels.PTX_ALL]
+          assert not miss2, miss2
+          print("Muse Glimmer 1.5 30B SM86 PTX entries OK:", len(ks) + len(ks2))
           PY
