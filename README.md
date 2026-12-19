@@ -27,7 +27,7 @@ INT4×INT8 kernels: 110 tok/s batched prefill, ~33 tok/s greedy decode).
 | [`qwen3.5-4b-t4-ptx`](variants/qwen3.5-4b-t4-ptx/) | Qwen3.5-4B (text) | Tesla T4, PTX → SM75 SASS | **working** | 41.5 tok/s decode, 5.0 GB |
 | [`smollm3-3b-t4-ptx`](variants/smollm3-3b-t4-ptx/) | SmolLM3-3B | Tesla T4, PTX → SM75 SASS | **working** | 57.3 tok/s decode, 3.8 GB |
 | [`mistral-7b-t4-ptx`](variants/mistral-7b-t4-ptx/) | Mistral-7B-Instruct-v0.3 | Tesla T4, PTX → SM75 SASS | **working** | 27.9 tok/s decode, 8.6 GB |
-| [`muse-glimmer-1.5-30b-rtx3090-ptx`](variants/muse-glimmer-1.5-30b-rtx3090-ptx/) | Muse Glimmer 1.5 30B INT4 | RTX 3090, PTX → SM86 SASS | **stage 3** (MMA prefill + spec verify) | 563 tok/s prefill (1024 tok), up to 129–149 tok/s decode with suffix drafting |
+| [`muse-glimmer-1.5-30b-rtx3090-ptx`](variants/muse-glimmer-1.5-30b-rtx3090-ptx/) | Muse Glimmer 1.5 30B INT4 | RTX 3090, PTX → SM86 SASS | **stage 4** (MMA prefill + DFlash-2 spec) | 556–563 tok/s prefill (1024 tok); DFlash-2 150–285 tok/s decode (285 tok/s reasoning, 259 loop; 220 W cap) |
 
 More variants (other NVIDIA generations, other models) are underway.
 See [`docs/ADDING_A_VARIANT.md`](docs/ADDING_A_VARIANT.md) if you want to add
@@ -198,7 +198,7 @@ silicon-llm/
 │   ├── qwen3.5-4b-t4-ptx/     # Qwen3.5-4B text, hybrid DeltaNet + attention
 │   ├── smollm3-3b-t4-ptx/     # SmolLM3-3B, hybrid NoPE + RoPE attention
 │   ├── mistral-7b-t4-ptx/     # Mistral-7B-Instruct, 32Q/8KV GQA, untied LM head
-│   └── muse-glimmer-1.5-30b-rtx3090-ptx/  # Muse Glimmer 1.5 30B INT4, SM86 (stage 0)
+│   └── muse-glimmer-1.5-30b-rtx3090-ptx/  # Muse Glimmer 1.5 30B INT4, SM86 (stage 4)
 ├── benchmarks/                # per-variant benchmark notes
 ├── docs/                      # repo-wide contributor docs
 ├── scripts/                   # model download helpers

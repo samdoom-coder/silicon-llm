@@ -468,3 +468,136 @@ Measured through the server after the fix:
 - raw loop prompt `/v1/completions`: **147.1 tok/s decode**, 96 tok in 0.71 s (acc 1.00)
 - long chat prompt (610 tok) `/v1/chat/completions`: **36.4 tok/s** decode (was 18.3)
 - short chat: 37.3 tok/s; prefill 533-578 tok/s
+
+
+---
+
+# Stage 4 — DFlash-2 assistant speculative decoding
+
+Downloads and loads the public assistant checkpoint
+`meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` (1.75 GB) from
+`/root/muse-int4-assistant` (override with `MUSE_ASSISTANT_DIR`). It is a
+5-layer block-diffusion drafter (hidden 6656, 32 Q / 8 KV heads, sliding
+window 2048, block size 16, mask token 201818, target taps at layers
+1/13/25/37/49, dynamic conv kernel 2 / group 16, candidate selector rank 256
+top-16). If the directory is absent the engine starts with `draft_enabled =
+False` and the Stage 3 suffix drafter/verify path still works.
+
+## Drafter architecture (`dflash.py`, `dflash_kernels.py`)
+
+- **Weights**: raw packed safetensors loader (no torch); q4 packed/scale/
+  offset on `fc`, per-layer `q`,`k`,`v`,`o`,`gate`,`up`,`down` (concatenated
+  to `qkv` [6144, 6656], `kv` [2048, 6656], `gu` [39936, 6656] for fewer
+  GEMM calls) plus BF16 norms, conv kernels/projections and selector tensors.
+  Loads in ~0.7 s on the instance.
+- **Context taps**: `capture_taps` copies BF16 target residuals after layers
+  1/13/25/37/49 during prefill and verify (`[rows, 5, 6656]`). Prefill
+  captures only the last `min(prompt, 2048)` positions into a 130 MiB BF16
+  buffer; `DFlash.init_context` appends them in 16-row chunks to the 5-layer
+  BF16 ring KV cache (`[5][2048][8][128]` K and V, 40 MiB).
+- **Proposal**: each round seeds `[anchor, 201818 x15]`, embeds raw target q4
+  embeddings (no norm), and runs 5 layers: BF16 RMSNorm -> dense BF16
+  conv-kernel projection (tensor-core `dm_32_256`) -> grouped dynamic 2-tap
+  conv -> W4A8 tensor-core linear (`q4gemm_mma16_bf16` / split-K variant)
+  -> Q/K RMSNorm + RoPE (shared target cos/sin tables) -> block attention
+  over ring context window + all 16 bidirectional noise rows
+  (`draft_attn16`) -> residual conv -> SwiGLU -> BF16. Final RMSNorm feeds
+  the target `lm_head` q4 weights (raw logits, no softcap/multiplier) and a
+  split+merge top-16 selector (`draft_top16_split` 8 vocab chunks x 15 rows
+  + `draft_top16_merge`), candidate selector codebooks and greedy chain
+  (`selector_pairs`/`selector_choose`).
+- **Draft linear precision**: the assistant checkpoint is W4A16; this port
+  optionally uses the same per-row dynamic INT8 activation quantization as
+  the target (`use_a8=True` default) with INT4 weights, which halves draft
+  GEMM time on the power-capped card. Set `MUSE_DFLASH_A16=1` to force the
+  exact BF16 W4A16 kernels (`w4a16_mma16_c*`); both paths share the same
+  conv/attention/selector code.
+- **Target verification**: `Engine.verify_dflash(tokens16, pos0, taps)`
+  runs a 16-token INT8 MMA batch (`q4gemm_mma16_c128`, split-K on small-N
+  layers, fused norm+quant / qk-norm+RoPE+KV kernels), captures taps and
+  returns 16 greedy target ids. `Engine.greedy_dflash` proposes 15 tokens,
+  accepts the matching prefix + correction/bonus token, appends accepted
+  target taps to the draft ring, and advances the target KV cache. Near the
+  context end it falls back to `step()`.
+
+## Target verify kernel fusions
+
+New fused target kernels replace ~14 launches/layer with 7-8:
+`rmsnorm_w_quant_rows_canon` (RMSNorm + canonical INT8 + xsum),
+`qknorm_rope_kv_rows` (q/k norm + q scale + RoPE + K/V cache in one warp
+kernel), `sigmoid_mul_quant_strided` (gate + quant), `post_add_pre_quant_rows`
+(post-attn residual + pre-FFN norm + quant), `post_add_pre_quant_part3`
+(3-way split-K reduction + residual + next-layer norm + quant, also used to
+fuse post-FFN + next-layer input norm), and `silu_mul_quant_split` (SwiGLU +
+quant, 1024 threads/row). All fused kernels match the unfused Stage 2/3 path
+bit-for-bit in unit tests (`test_fused_target.py`, `test_dflash_kernels.py`).
+
+## Stage 4 results (RTX 3090, 220 W cap, driver 535 / CUDA 12.2)
+
+`validate_stage4.py`:
+
+| Workload | Result |
+|---|---:|
+| prefill 1024 tok (MMA) | **555.7 tok/s** (1.84 s) |
+| prefill 128 tok MMA | 635.8 tok/s (201 ms) |
+| loop raw `Q: What is 17 * 23?` 96 tok | **259.3 tok/s** (em/round 10.7, acc 0.64) |
+| recurrence reasoning (chat) 200 tok | **285.3 tok/s** (em/round 12.5, acc 0.76) |
+| C++ chat 160 tok | 170.8 tok/s (em/round 7.3, acc 0.42) |
+| C++ raw 128 tok | 204.2 tok/s (em/round 8.5, acc 0.50) |
+| short chat 64 tok | 152.1 tok/s (em/round 6.4, acc 0.35) |
+| prose story 96 tok | 42.7 tok/s (em/round 1.8, acc 0.05) |
+| correctness (48 greedy tokens, loop prompt) | **48/48 identical** to batch-1; batch-1 33.9 tok/s vs DFlash 187.4 tok/s |
+| long context 716 tok prompt | 78.0 tok/s, 3.8 em/round, 48.3 ms/round |
+| wrap test 2422 tok prompt (>2048 ring) | runs; 63.0 tok/s, 63.5 ms/round, 4.0 em/round |
+
+Round time on this instance is ~42 ms (draft ~5.7 ms + verify ~34 ms +
+append ~0.3 ms + host sync). **Power-cap caveat**: the container caps the GPU
+at 220 W. During sustained INT8 MMA the SM clock throttles to ~450-900 MHz
+and the whole round draws ~220 W (~9 J/round); a plain copy kernel reaches
+835 GB/s only when nearly all power goes to HBM. Under the 220 W cap this
+makes the round energy-limited, so Strata's ~25 ms / 250-317 tok/s CUDA 13
+numbers (typically observed at stock ~350 W) cannot be matched consistently
+on this instance. The same work at higher power scales roughly linearly;
+on this cap we measured up to 285 tok/s on high-acceptance structured
+prompts and 150-260 tok/s on typical code/chat, with prose limited by the
+drafter's low accept rate (DFlash-2 block proposals do not help open-ended
+creative prose much).
+
+## Files added (Stage 4)
+
+- `dflash_kernels.py`: `w4a16_mma16_c*`, `dense_bf16_m16`,
+  `rmsnorm_bf16_rows`, `embed_raw16`, `dconv16`, `draft_qk_rope16`,
+  `draft_ctx_kv`, `draft_attn16`, `swiglu16`, `draft_top16`,
+  `draft_top16_split/merge`, `selector_pairs/choose`, `capture_taps`,
+  `quant8_rows_bf16`, `round_bf16_rows`
+- `dflash.py`: safetensors raw loader, ring cache, `append_context`,
+  `init_context`, A8/A16 `generate`
+- `prefill_kernels.py`: `q4gemm_mma16_c64/c128` (+ bf16, split-K variants),
+  `dense_bf16_mma16` (`dm_32_256`), `gemm_split_reduce[_bf16]`,
+  `post_add_pre_quant_part3`, fused target kernels
+- `muse_model.py`: `DFlash` loading, tap capture, `verify_dflash`,
+  `greedy_dflash`, fused verify/prefill loop
+- `serve_muse.py` / `run_muse.py`: DFlash default in greedy/spec modes
+- `test_dflash_kernels.py`, `test_fused_target.py`, `validate_stage4.py`
+- `benchmarks/muse-glimmer-1.5-30b-rtx3090-ptx-stage4.md`
+
+Quick CLI checks:
+
+```bash
+# DFlash speculative decode (raw prompt, loop)
+python3 run_muse.py --prompt "Q: What is 17 * 23?
+A: " --max-new 96 --dflash
+
+# chat template + DFlash
+python3 run_muse.py --chat --prompt "Compute 37*19. Answer in digits only." \
+    --reasoning-effort low --max-new 96 --dflash
+
+# full benchmark table
+python3 validate_stage4.py
+```
+
+`serve_muse.py` now uses `greedy_dflash` whenever the assistant is loaded
+(greedy requests); the browser checkbox is labelled "DFlash-2 speculative
+decode"; timings include `mode` (`dflash`/`suffix`/`batch1`), `rounds`,
+`acceptance`, and `emitted_per_round`. `run_muse.py --spec` remains the
+zero-model suffix drafter fallback.

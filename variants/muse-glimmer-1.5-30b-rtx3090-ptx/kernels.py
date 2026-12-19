@@ -24,6 +24,7 @@ import numpy as np
 
 from int4_ptx import PTX_SRC as PTX_Q4, GPU, _check, _init_libcu
 from prefill_kernels import PTX_STAGE2
+from dflash_kernels import PTX_DFLASH
 
 LOG2E_HEX = "0f3FB8AA3B"  # 1.4426950408889634
 
@@ -1583,7 +1584,7 @@ PTX_EXTRA = "".join(
     )
 )
 
-PTX_ALL = PTX_Q4 + PTX_EXTRA + PTX_STAGE2
+PTX_ALL = PTX_Q4 + PTX_EXTRA + PTX_STAGE2 + PTX_DFLASH
 
 
 def ptr_add(p, nbytes):
@@ -1807,3 +1808,173 @@ class MuseGPU(GPU):
         self.launch2("attn_split_merge", [Part, Out, ctypes.c_uint32(T),
                                           ctypes.c_uint32(qh), ctypes.c_uint32(nsplit),
                                           ctypes.c_uint32(outstr)], qh, T, 128)
+
+    def q4gemm_mma16(self, W, S, O, XQ, XS, XSC, Y, M, K, Tpad=16, cols=128):
+        """T=16 token tile INT8 MMA GEMM (fractional_q4 x INT8 canonical)."""
+        self.launch2(f"q4gemm_mma16_c{cols}",
+                     [W, S, O, XQ, XS, XSC, Y,
+                      ctypes.c_uint32(M), ctypes.c_uint32(K)],
+                     (M + cols - 1) // cols, 1, 256)
+
+    # ---- Stage 4 DFlash-2 drafter kernels --------------------------------
+    def w4a16_mma16(self, W, S, O, X, Y, M, K, cols=128):
+        self.launch2(f"w4a16_mma16_c{cols}",
+                     [W, S, O, X, Y, ctypes.c_uint32(M), ctypes.c_uint32(K)],
+                     (M + cols - 1) // cols, 1, 256)
+
+    def dense_bf16_m16(self, W, X, Y, M, K):
+        self.launch2("dense_bf16_m16",
+                     [W, X, Y, ctypes.c_uint32(M), ctypes.c_uint32(K)],
+                     (M + 7) // 8, 1, 256)
+
+    def rmsnorm_bf16_rows(self, X, W, Y, T, N, eps):
+        self.launch2("rmsnorm_bf16_rows",
+                     [X, W, Y, ctypes.c_uint32(T), ctypes.c_uint32(N),
+                      ctypes.c_float(eps)], T, 1, 256)
+
+    def embed_raw16(self, W, S, O, Ids, Y, K):
+        self.launch2("embed_raw16",
+                     [W, S, O, Ids, Y, ctypes.c_uint32(K)], 16, 1, 256)
+
+    def dconv16(self, X, Delta, Base, Out, Res, Side):
+        self.launch2("dconv16",
+                     [X, Delta, Base, Out, Res, ctypes.c_uint32(Side)],
+                     (6656 + 255) // 256, 16, 256)
+
+    def draft_qk_rope16(self, QKV, QN, KN, Cos, Sin, Pos0, Eps):
+        self.launch2("draft_qk_rope16",
+                     [QKV, QN, KN, Cos, Sin, ctypes.c_uint32(Pos0),
+                      ctypes.c_float(Eps)], 40, 16, 32)
+
+    def draft_ctx_kv(self, KV, KN, Cos, Sin, Kc, Vc, PosStart, NRows, Win, Eps):
+        self.launch2("draft_ctx_kv",
+                     [KV, KN, Cos, Sin, Kc, Vc, ctypes.c_uint32(PosStart),
+                      ctypes.c_uint32(NRows), ctypes.c_uint32(Win),
+                      ctypes.c_float(Eps)], 8, NRows, 32)
+
+    def draft_attn16(self, QKV, Kc, Vc, Out, Pos0, Win):
+        self.launch2("draft_attn16",
+                     [QKV, Kc, Vc, Out, ctypes.c_uint32(Pos0),
+                      ctypes.c_uint32(Win)], 32, 16, 32)
+
+    def swiglu16(self, Gu, Out):
+        self.launch2("swiglu16", [Gu, Out], (19968 + 255) // 256, 16, 256)
+
+    def draft_top16(self, Logits, Scores, Ids, Vocab):
+        self.launch2("draft_top16",
+                     [Logits, Scores, Ids, ctypes.c_uint32(Vocab)], 15, 1, 256)
+
+    def selector_pairs(self, Pred, Succ, Gate, CandScores, CandIds, Scores, Anchor):
+        self.launch2("selector_pairs",
+                     [Pred, Succ, Gate, CandScores, CandIds, Scores,
+                      ctypes.c_uint32(Anchor)], 32, 15, 256)
+
+    def selector_choose(self, Scores, CandScores, CandIds, Out, Anchor):
+        self.launch("selector_choose",
+                    [Scores, CandScores, CandIds, Out, ctypes.c_uint32(Anchor)], 1, 1)
+
+    def capture_taps(self, X, Dst, T, Tap, Pos0, Row0, MaxRows):
+        self.launch2("capture_taps",
+                     [X, Dst, ctypes.c_uint32(T), ctypes.c_uint32(Tap),
+                      ctypes.c_int32(Pos0), ctypes.c_int32(Row0),
+                      ctypes.c_uint32(MaxRows)], T, 1, 256)
+
+    def round_bf16_rows(self, X, T, N):
+        self.launch2("round_bf16_rows",
+                     [X, ctypes.c_uint32(T), ctypes.c_uint32(N)], T, 1, 256)
+
+    # ---- Stage 4 fused target verify/prefill kernels ---------------------
+    def rmsnorm_w_quant_rows_canon(self, X, W, XQ, XS, XSC, T, N, eps):
+        self.launch2("rmsnorm_w_quant_rows_canon",
+                     [X, W, XQ, XS, XSC, ctypes.c_uint32(T), ctypes.c_uint32(N),
+                      ctypes.c_float(eps)], T, 1, 256)
+
+    def post_add_pre_quant_rows(self, R, Wpost, X, Wpre, Tmp, XQ, XS, XSC,
+                                T, N, eps_post, eps_pre):
+        self.launch2("post_add_pre_quant_rows",
+                     [R, Wpost, X, Wpre, Tmp, XQ, XS, XSC,
+                      ctypes.c_uint32(T), ctypes.c_uint32(N),
+                      ctypes.c_float(eps_post), ctypes.c_float(eps_pre)], T, 1, 256)
+
+    def sigmoid_mul_quant_strided(self, A, G, XQ, XS, XSC, T, Str):
+        self.launch2("sigmoid_mul_quant_strided",
+                     [A, G, XQ, XS, XSC, ctypes.c_uint32(T), ctypes.c_uint32(Str)],
+                     T, 1, 256)
+
+    def silu_mul_quant_split(self, Gu, Tmp, XQ, XS, XSC, N, T, Str):
+        self.launch2("silu_mul_quant_split",
+                     [Gu, Tmp, XQ, XS, XSC, ctypes.c_uint32(T),
+                      ctypes.c_uint32(N), ctypes.c_uint32(Str)], T, 1, 1024)
+
+    def qknorm_rope_kv_rows(self, Q, K, V, Kc, Vc, Cos, Sin, pos0, T, stride,
+                            qh, nkv, qscale, eps, local):
+        self.launch2("qknorm_rope_kv_rows",
+                     [Q, K, V, Kc, Vc, Cos, Sin, ctypes.c_uint32(pos0),
+                      ctypes.c_uint32(T), ctypes.c_uint32(stride),
+                      ctypes.c_uint32(qh), ctypes.c_uint32(nkv),
+                      ctypes.c_float(qscale), ctypes.c_float(eps),
+                      ctypes.c_uint32(1 if local else 0)],
+                     qh + nkv, T, 32)
+
+    def q4gemm_mma16_bf16(self, W, S, O, XQ, XS, XSC, Y, M, K, cols=128):
+        self.launch2(f"q4gemm_mma16_bf16_c{cols}",
+                     [W, S, O, XQ, XS, XSC, Y,
+                      ctypes.c_uint32(M), ctypes.c_uint32(K)],
+                     (M + cols - 1) // cols, 1, 256)
+
+    def quant8_rows_bf16(self, X, XQ, XS, XSC, T, N):
+        self.launch2("quant8_rows_bf16",
+                     [X, XQ, XS, XSC, ctypes.c_uint32(T), ctypes.c_uint32(N)],
+                     T, 1, 256)
+
+    def dense_bf16_mma16(self, W, X, Y, M, K):
+        self.launch2("dm_32_256", [W, X, Y, ctypes.c_uint32(M), ctypes.c_uint32(K)],
+                     (M + 31) // 32, 1, 128)
+
+    def draft_top16_fast(self, Logits, SScores, SIds, OScores, OIds, Vocab, Splits=8):
+        chunk = (Vocab + Splits - 1) // Splits
+        self.launch2("draft_top16_split",
+                     [Logits, SScores, SIds, ctypes.c_uint32(Vocab),
+                      ctypes.c_uint32(chunk)], 15, Splits, 256)
+        self.launch2("draft_top16_merge",
+                     [SScores, SIds, OScores, OIds, ctypes.c_uint32(Splits)],
+                     15, 1, 32)
+
+    def q4gemm_mma16_sk(self, W, S, O, XQ, XS, XSC, Part, Y, M, K, nsplit=2, cols=128):
+        self.launch2(f"q4gemm_mma16_sk{cols}",
+                     [W, S, O, XQ, XS, XSC, Part, ctypes.c_uint32(M),
+                      ctypes.c_uint32(K), ctypes.c_uint32(nsplit)],
+                     (M + cols - 1) // cols, nsplit, 256)
+        self.launch2("gemm_split_reduce",
+                     [Part, Y, XSC, ctypes.c_uint32(M), ctypes.c_uint32(nsplit)],
+                     (M + 255) // 256, 16, 256)
+
+    def q4gemm_mma16_sk_bf16(self, W, S, O, XQ, XS, XSC, Part, Y, M, K,
+                             nsplit=2, cols=128):
+        self.launch2(f"q4gemm_mma16_sk_bf16{cols}",
+                     [W, S, O, XQ, XS, XSC, Part, ctypes.c_uint32(M),
+                      ctypes.c_uint32(K), ctypes.c_uint32(nsplit)],
+                     (M + cols - 1) // cols, nsplit, 256)
+        self.launch2("gemm_split_reduce_bf16",
+                     [Part, Y, XSC, ctypes.c_uint32(M), ctypes.c_uint32(nsplit)],
+                     (M + 255) // 256, 16, 256)
+
+    def post_add_pre_quant_part3(self, Part, XSC, Wpost, X, Wpre, Tmp,
+                                 XQ, XS, T, N, eps_post, eps_pre):
+        self.launch2("post_add_pre_quant_part3",
+                     [Part, XSC, Wpost, X, Wpre, Tmp, XQ, XS,
+                      ctypes.c_uint32(T), ctypes.c_uint32(N),
+                      ctypes.c_float(eps_post), ctypes.c_float(eps_pre)],
+                     T, 1, 256)
+
+    def q4gemm_mma16_sk_raw(self, W, S, O, XQ, XS, XSC, Part, M, K,
+                            nsplit=3, cols=128):
+        self.launch2(f"q4gemm_mma16_sk{cols}",
+                     [W, S, O, XQ, XS, XSC, Part, ctypes.c_uint32(M),
+                      ctypes.c_uint32(K), ctypes.c_uint32(nsplit)],
+                     (M + cols - 1) // cols, nsplit, 256)
+
+    def gemm_split_reduce(self, Part, Y, XSC, M, nsplit=3):
+        self.launch2("gemm_split_reduce",
+                     [Part, Y, XSC, ctypes.c_uint32(M), ctypes.c_uint32(nsplit)],
+                     (M + 255) // 256, 16, 256)
