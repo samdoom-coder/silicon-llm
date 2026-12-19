@@ -193,6 +193,7 @@ class Engine:
         self.logits = g.alloc(VOCAB * 4)
         self.argmax_out = g.alloc(4)
         self.am_scratch = g.alloc(64 * 8)
+        self.attn_part = g.alloc(32 * 32 * 8 * 132 * 4)   # split-K attention partials
 
     def _build_tables(self):
         inv = 1.0 / (ROPE_THETA ** (np.arange(0, HEAD_DIM, 2, dtype=np.float64) / HEAD_DIM))
@@ -227,9 +228,9 @@ class Engine:
                       ptr_add(L.vc, pos * KV_DIM * 4), KV_DIM)
             # same warp attention kernel as prefill (T=1) so prefill and
             # decode share one fp32 reduction order
-            g.attn_warp_decode(qp, L.kc, L.vc, self.attn_out, pos,
-                               QKVG_DIM, Q_DIM, HEAD_DIM, N_Q // N_KV, N_KV,
-                               ATTN_SCALE, L.local, SLIDING_WINDOW)
+            g.attn_splitK(qp, L.kc, L.vc, self.attn_part, self.attn_out, pos, 1,
+                          QKVG_DIM, Q_DIM, HEAD_DIM, N_Q // N_KV, N_KV, 8,
+                          ATTN_SCALE, L.local, SLIDING_WINDOW)
             g.sigmoid_mul_quant8(self.attn_out, gp, self.attn_gated, xq, xs, xsc, Q_DIM)
             g.q4gemv_v2(L.o[0], L.o[1], L.o[2], xq, xs, self.o, HIDDEN, Q_DIM, xsc)
             g.post_add_pre(self.o, L.post_attn_norm, x, L.pre_ffn_norm, h,
@@ -309,9 +310,14 @@ class Engine:
                 g.rope_rows(qp, kp, self.cos_tab, self.sin_tab, pos0,
                             QKVG_DIM, N_Q, HEAD_DIM, Tpad)
             g.kv_copy_rows(kp, vp, L.kc, L.vc, pos0, T, QKVG_DIM)
-            g.attn_warp_prefill(qp, L.kc, L.vc, self.pf_attn, pos0, T,
-                                QKVG_DIM, Q_DIM, HEAD_DIM, N_Q // N_KV, N_KV,
-                                ATTN_SCALE, L.local, SLIDING_WINDOW)
+            if T <= 32:
+                g.attn_splitK(qp, L.kc, L.vc, self.attn_part, self.pf_attn, pos0, T,
+                              QKVG_DIM, Q_DIM, HEAD_DIM, N_Q // N_KV, N_KV, 8,
+                              ATTN_SCALE, L.local, SLIDING_WINDOW)
+            else:
+                g.attn_warp_prefill(qp, L.kc, L.vc, self.pf_attn, pos0, T,
+                                    QKVG_DIM, Q_DIM, HEAD_DIM, N_Q // N_KV, N_KV,
+                                    ATTN_SCALE, L.local, SLIDING_WINDOW)
             g.sigmoid_mul_strided(self.pf_attn, gp, self.pf_gated,
                                   Q_DIM, Tpad, QKVG_DIM)
             if mma:
@@ -529,9 +535,9 @@ class Engine:
                     break
                 if m == 0:
                     zero_streak += 1
-                    if zero_streak >= 2:
-                        skip_left = 8
-                        zero_streak = 0
+                    skip_left = 12
+                    if zero_streak >= 3:
+                        skip_left = 10 ** 9   # drafter is not helping here
                 else:
                     zero_streak = 0
             else:

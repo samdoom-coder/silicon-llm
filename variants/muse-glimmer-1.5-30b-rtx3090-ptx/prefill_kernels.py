@@ -1908,6 +1908,244 @@ ARS_DONE:
 """
 
 
+def _gen_attn_split():
+    """Split-K warp attention for small query counts (decode T=1, verify T<=32).
+
+    Grid = T * qh * nsplit blocks, block = 32 (one warp). Block index decodes to
+    (token j, head hq, split s). Each warp covers a contiguous slice of the KV
+    range (chunk = ceil(n/nsplit)), keeps 4 head dims per lane (v4 loads) and
+    online-softmax state, then writes a partial (acc[128] fp32, m, l) to
+    pPart[(j*qh+hq)*nsplit+s].
+    """
+    wr = []
+    for off in (16, 8, 4, 2, 1):
+        wr.append(f"    shfl.sync.down.b32 %f20, %f9, {off}, 0x1f, 0xffffffff;")
+        wr.append("    add.f32 %f9, %f9, %f20;")
+    wr.append("    shfl.sync.idx.b32 %f9, %f9, 0, 0x1f, 0xffffffff;")
+    return f"""
+.visible .entry attn_split(
+    .param .u64 pQ, .param .u64 pKc, .param .u64 pVc, .param .u64 pPart,
+    .param .u32 pPos0, .param .u32 pT, .param .u32 pQStr, .param .u32 pQH,
+    .param .u32 pHD, .param .u32 pKVG, .param .u32 pNKV, .param .u32 pNSplit,
+    .param .f32 pScale, .param .u32 pLocal, .param .u32 pWin)
+{{
+    .reg .pred %p<4>;
+    .reg .b32 %r<40>;
+    .reg .b64 %rd<14>;
+    .reg .f32 %f<26>;
+
+    ld.param.u64 %rd1, [pQ];
+    ld.param.u64 %rd2, [pKc];
+    ld.param.u64 %rd3, [pVc];
+    ld.param.u64 %rd4, [pPart];
+    ld.param.u32 %r10, [pPos0];
+    ld.param.u32 %r11, [pT];
+    ld.param.u32 %r12, [pQStr];
+    ld.param.u32 %r13, [pQH];
+    ld.param.u32 %r14, [pHD];
+    ld.param.u32 %r15, [pKVG];
+    ld.param.u32 %r16, [pNKV];
+    ld.param.u32 %r17, [pNSplit];
+    ld.param.f32 %f15, [pScale];
+    ld.param.u32 %r18, [pLocal];
+    ld.param.u32 %r19, [pWin];
+
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r2, %ctaid.x;
+    // decode block index: split, hq, j
+    div.u32 %r20, %r2, %r17;
+    mul.lo.u32 %r21, %r20, %r17;
+    sub.u32 %r22, %r2, %r21;          // split
+    div.u32 %r23, %r20, %r13;
+    mul.lo.u32 %r21, %r23, %r13;
+    sub.u32 %r6, %r20, %r21;          // head hq
+    mov.u32 %r5, %r23;                // token j
+    setp.ge.u32 %p1, %r5, %r11;
+    @%p1 bra ASP_DONE;
+
+    shl.b32 %r24, %r1, 2;             // d = lane*4
+    add.u32 %r25, %r10, %r5;          // pos = pos0 + j
+    add.u32 %r26, %r25, 1;            // pos+1
+    setp.ne.u32 %p3, %r18, 0;
+    @%p3 bra ASP_LOC;
+    mov.u32 %r27, %r26;               // n
+    mov.u32 %r28, 0;                  // start
+    bra ASP_HAVE;
+ASP_LOC:
+    min.u32 %r27, %r26, %r19;
+    sub.u32 %r28, %r26, %r27;
+ASP_HAVE:
+    // slice [t_lo, t_hi) for this split
+    add.u32 %r29, %r27, %r17;
+    sub.u32 %r29, %r29, 1;
+    div.u32 %r29, %r29, %r17;         // chunk = ceil(n/nsplit)
+    mul.lo.u32 %r30, %r22, %r29;      // t_lo
+    add.u32 %r31, %r30, %r29;
+    min.u32 %r31, %r31, %r27;         // t_hi
+
+    // init zeros / -inf
+    mov.f32 %f11, 0fFF7FFFFF;         // m
+    mov.f32 %f12, 0f00000000;         // l
+    mov.f32 %f13, 0f00000000;
+    mov.f32 %f14, 0f00000000;
+    mov.f32 %f16, 0f00000000;
+    mov.f32 %f17, 0f00000000;
+    setp.ge.u32 %p1, %r30, %r31;
+    @%p1 bra ASP_WRITE;               // empty slice
+
+    div.u32 %r7, %r6, %r15;           // kv head
+    // q ptr
+    mul.lo.u32 %r32, %r5, %r12;
+    mad.lo.u32 %r32, %r6, %r14, %r32;
+    add.u32 %r32, %r32, %r24;
+    mul.wide.u32 %rd5, %r32, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    ld.global.v4.f32 {{%f1,%f2,%f3,%f4}}, [%rd6];
+
+    // kv ptr at token start + t_lo
+    mul.lo.u32 %r33, %r16, %r14;       // nkv*hd
+    mul.lo.u32 %r34, %r28, %r33;       // start*nkv*hd
+    mad.lo.u32 %r34, %r7, %r14, %r34;  // + kvh*hd
+    add.u32 %r34, %r34, %r24;          // + d
+    mad.lo.u32 %r34, %r30, %r33, %r34; // + t_lo*nkv*hd
+    mul.wide.u32 %rd7, %r34, 4;
+    add.u64 %rd8, %rd2, %rd7;
+    add.u64 %rd9, %rd3, %rd7;
+    mul.lo.u32 %r35, %r33, 4;          // token stride bytes
+    cvt.u64.u32 %rd10, %r35;
+
+    mov.u32 %r36, %r30;               // t
+ASP_T:
+    setp.ge.u32 %p1, %r36, %r31;
+    @%p1 bra ASP_WRITE;
+    ld.global.v4.f32 {{%f5,%f6,%f7,%f8}}, [%rd8];
+    mul.f32 %f9, %f1, %f5;
+    fma.rn.f32 %f9, %f2, %f6, %f9;
+    fma.rn.f32 %f9, %f3, %f7, %f9;
+    fma.rn.f32 %f9, %f4, %f8, %f9;
+{chr(10).join(wr)}
+    mul.f32 %f9, %f9, %f15;
+    max.f32 %f10, %f11, %f9;
+    sub.f32 %f19, %f11, %f10;
+    mul.f32 %f19, %f19, 0f3FB8AA3B;
+    ex2.approx.f32 %f19, %f19;
+    sub.f32 %f18, %f9, %f10;
+    mul.f32 %f18, %f18, 0f3FB8AA3B;
+    ex2.approx.f32 %f18, %f18;
+    mul.f32 %f12, %f12, %f19;
+    add.f32 %f12, %f12, %f18;
+    mov.f32 %f11, %f10;
+    ld.global.v4.f32 {{%f5,%f6,%f7,%f8}}, [%rd9];
+    mul.f32 %f13, %f13, %f19;
+    fma.rn.f32 %f13, %f18, %f5, %f13;
+    mul.f32 %f14, %f14, %f19;
+    fma.rn.f32 %f14, %f18, %f6, %f14;
+    mul.f32 %f16, %f16, %f19;
+    fma.rn.f32 %f16, %f18, %f7, %f16;
+    mul.f32 %f17, %f17, %f19;
+    fma.rn.f32 %f17, %f18, %f8, %f17;
+    add.u64 %rd8, %rd8, %rd10;
+    add.u64 %rd9, %rd9, %rd10;
+    add.u32 %r36, %r36, 1;
+    bra ASP_T;
+
+ASP_WRITE:
+    // partial base: ((j*qh + hq)*nsplit + split) * 132 floats
+    mad.lo.u32 %r37, %r5, %r13, %r6;
+    mul.lo.u32 %r37, %r37, %r17;
+    add.u32 %r37, %r37, %r22;
+    mul.wide.u32 %rd11, %r37, 528;    // 132 floats = 528 bytes
+    add.u64 %rd12, %rd4, %rd11;
+    shl.b32 %r38, %r1, 4;             // lane*16 bytes
+    cvt.u64.u32 %rd13, %r38;
+    add.u64 %rd12, %rd12, %rd13;
+    st.global.v4.f32 [%rd12], {{%f13,%f14,%f16,%f17}};
+    setp.ne.u32 %p2, %r1, 0;
+    @%p2 bra ASP_DONE;
+    sub.u64 %rd12, %rd12, %rd13;      // base of partial
+    st.global.f32 [%rd12+512], %f11;  // m at float 128
+    st.global.f32 [%rd12+516], %f12;  // l at float 129
+ASP_DONE:
+    ret;
+}}
+"""
+
+
+def _gen_attn_split_merge():
+    return f"""
+.visible .entry attn_split_merge(
+    .param .u64 pPart, .param .u64 pOut, .param .u32 pT, .param .u32 pQH,
+    .param .u32 pNSplit, .param .u32 pOutStr)
+{{
+    .reg .pred %p<4>;
+    .reg .b32 %r<24>;
+    .reg .b64 %rd<12>;
+    .reg .f32 %f<14>;
+
+    ld.param.u64 %rd1, [pPart];
+    ld.param.u64 %rd2, [pOut];
+    ld.param.u32 %r10, [pT];
+    ld.param.u32 %r11, [pQH];
+    ld.param.u32 %r12, [pNSplit];
+    ld.param.u32 %r13, [pOutStr];
+
+    mov.u32 %r1, %tid.x;              // d 0..127
+    mov.u32 %r6, %ctaid.x;            // hq
+    mov.u32 %r5, %ctaid.y;            // j
+    setp.ge.u32 %p1, %r5, %r10;
+    @%p1 bra ASM_DONE;
+    mad.lo.u32 %r14, %r5, %r11, %r6;  // j*qh + hq
+    mul.lo.u32 %r14, %r14, %r12;      // * nsplit
+    mul.wide.u32 %rd3, %r14, 528;
+    add.u64 %rd4, %rd1, %rd3;         // base partial
+
+    // find global max m*
+    mov.f32 %f1, 0fFF7FFFFF;
+    mov.u32 %r15, 0;
+ASM_MAX:
+    setp.ge.u32 %p1, %r15, %r12;
+    @%p1 bra ASM_MAXD;
+    mul.wide.u32 %rd5, %r15, 528;
+    add.u64 %rd6, %rd4, %rd5;
+    ld.global.f32 %f2, [%rd6+512];
+    max.f32 %f1, %f1, %f2;
+    add.u32 %r15, %r15, 1;
+    bra ASM_MAX;
+ASM_MAXD:
+    mov.f32 %f3, 0f00000000;          // total l
+    mov.f32 %f4, 0f00000000;          // acc
+    mov.u32 %r15, 0;
+ASM_SUM:
+    setp.ge.u32 %p1, %r15, %r12;
+    @%p1 bra ASM_SUMD;
+    mul.wide.u32 %rd5, %r15, 528;
+    add.u64 %rd6, %rd4, %rd5;
+    ld.global.f32 %f2, [%rd6+512];
+    ld.global.f32 %f5, [%rd6+516];
+    sub.f32 %f2, %f2, %f1;
+    mul.f32 %f2, %f2, 0f3FB8AA3B;
+    ex2.approx.f32 %f2, %f2;
+    fma.rn.f32 %f3, %f5, %f2, %f3;
+    mul.wide.u32 %rd7, %r1, 4;
+    add.u64 %rd6, %rd6, %rd7;
+    ld.global.f32 %f6, [%rd6];
+    fma.rn.f32 %f4, %f6, %f2, %f4;
+    add.u32 %r15, %r15, 1;
+    bra ASM_SUM;
+ASM_SUMD:
+    div.rn.f32 %f4, %f4, %f3;
+    mul.lo.u32 %r16, %r5, %r13;
+    mad.lo.u32 %r16, %r6, 128, %r16;
+    add.u32 %r16, %r16, %r1;
+    mul.wide.u32 %rd8, %r16, 4;
+    add.u64 %rd9, %rd2, %rd8;
+    st.global.f32 [%rd9], %f4;
+ASM_DONE:
+    ret;
+}}
+"""
+
+
 def _gen_attn_warp_prefill():
     """Barrier-free prefill attention: one warp per (query token, query head).
     Each lane keeps 4 head-dim elements (v4 loads); dot reductions are warp
@@ -2050,6 +2288,8 @@ AWP_DONE:
 
 PTX_STAGE2 = "".join([
     _gen_attn_warp_prefill(),
+    _gen_attn_split(),
+    _gen_attn_split_merge(),
     _gen_quant8_rows_canon(),
     _gen_q4gemm_mma(),
     _gen_q4gemm_mma32(),
