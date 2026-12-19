@@ -172,3 +172,60 @@ jobs:
           assert not miss, miss
           print("Mistral-7B PTX entries OK")
           PY
+
+  muse-glimmer-3090-syntax:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: variants/muse-glimmer-1.5-30b-rtx3090-ptx
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install numpy tokenizers
+      - run: python -m py_compile int4_ptx.py kernels.py prefill_kernels.py dflash_kernels.py dflash.py muse_model.py run_muse.py serve_muse.py test_int4_gemv.py bench_int4_gemv.py test_kernels.py validate_stage1.py validate_stage2.py test_prefill_kernels.py test_mma_prefill.py test_splitk_attn.py validate_stage3.py test_dflash_kernels.py test_fused_target.py test_loader_offline.py validate_stage4.py
+      - run: python test_loader_offline.py
+      - name: PTX inventory
+        run: |
+          python - <<'PY'
+          import int4_ptx
+          ks = ["q4gemv_gs256"]
+          miss = [k for k in ks if f".visible .entry {k}(" not in int4_ptx.PTX_SRC]
+          assert not miss, miss
+          import kernels
+          ks2 = ["quant8", "rmsnorm_w", "post_norm_add", "post_add_pre", "qknorm",
+                 "rope_hs", "kv_copy", "attn", "sigmoid_mul", "silu_mul", "embed_norm",
+                 "rmsnorm_w_quant", "sigmoid_mul_quant8", "silu_mul_quant8",
+                 "argmax_softcap_part", "argmax_softcap_final", "q4gemv_gs256_pt", "q4gemv_gs256_v2"]
+          miss2 = [k for k in ks2 if f".visible .entry {k}(" not in kernels.PTX_ALL]
+          assert not miss2, miss2
+          import prefill_kernels
+          ks3 = ["quant8_rows_perm", "rmsnorm_w_quant_rows", "embed_norm_rows",
+                 "qknorm_rows", "rope_rows", "kv_copy_rows", "attn_prefill",
+                 "attn_warp_prefill", "sigmoid_mul_strided", "silu_mul_split",
+                 "post_add_pre_rows", "post_norm_add_rows",
+                 "q4gemm_gs256_t8", "q4gemm_gs256_t16"]
+          ks3 += ["quant8_rows", "q4gemm_mma", "q4gemm_mma32",
+                  "rmsnorm_w_rows", "argmax_softcap_rows",
+                  "q4gemm_mma16_c64", "q4gemm_mma16_c128",
+                  "q4gemm_mma16_bf16_c128", "q4gemm_mma16_sk128",
+                  "q4gemm_mma16_sk_bf16128", "dm_32_256",
+                  "gemm_split_reduce", "gemm_split_reduce_bf16",
+                  "rmsnorm_w_quant_rows_canon", "post_add_pre_quant_rows",
+                  "post_add_pre_quant_part3", "sigmoid_mul_quant_strided",
+                  "silu_mul_quant_split", "qknorm_rope_kv_rows"]
+          miss3 = [k for k in ks3 if f".visible .entry {k}(" not in prefill_kernels.PTX_STAGE2]
+          assert not miss3, miss3
+          import dflash_kernels
+          ks4 = ["w4a16_mma16_c64", "w4a16_mma16_c128", "dense_bf16_m16",
+                 "rmsnorm_bf16_rows", "embed_raw16", "dconv16",
+                 "draft_qk_rope16", "draft_ctx_kv", "draft_attn16",
+                 "swiglu16", "draft_top16", "selector_pairs", "selector_choose",
+                 "capture_taps", "quant8_rows_bf16", "draft_top16_split",
+                 "draft_top16_merge"]
+          miss4 = [k for k in ks4 if f".visible .entry {k}(" not in dflash_kernels.PTX_DFLASH]
+          assert not miss4, miss4
+          print("Muse Glimmer 1.5 30B SM86 PTX entries OK:",
+                len(ks) + len(ks2) + len(ks3) + len(ks4))
+          PY

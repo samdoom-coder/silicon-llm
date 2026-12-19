@@ -10,9 +10,12 @@
 stay close to the hardware: hand-written PTX/SASS on the GPU side, hand-written
 NASM/AVX on the CPU side, with small hosts that own the launch loop.
 
-Seven working variants: **Qwen3-0.6B**, **1.7B**, **4B-Instruct**, **8B Q8_0
-GGUF**, **Qwen3.5-4B (text-only)**, **SmolLM3-3B**, and **Mistral-7B-Instruct**
-— all on a Tesla T4 with hand-written PTX compiled to SM75 SASS.
+Eight variants: seven working **Tesla T4 (SM75)** engines — **Qwen3-0.6B**,
+**1.7B**, **4B-Instruct**, **8B Q8_0 GGUF**, **Qwen3.5-4B (text-only)**,
+**SmolLM3-3B**, and **Mistral-7B-Instruct** — plus a **Stage 4 RTX 3090 (SM86)** engine for
+**Muse Glimmer 1.5 30B INT4** (hand-written PTX INT4×INT8 kernels, INT8
+tensor-core prefill, DFlash-2 speculative decode, HTTP server: 556 tok/s
+prefill, 150–285 tok/s decode on a 220 W-capped card).
 
 ## Variants
 
@@ -25,8 +28,9 @@ GGUF**, **Qwen3.5-4B (text-only)**, **SmolLM3-3B**, and **Mistral-7B-Instruct**
 | [`qwen3.5-4b-t4-ptx`](variants/qwen3.5-4b-t4-ptx/) | Qwen3.5-4B (text) | Tesla T4, PTX → SM75 SASS | **working** | 41.5 tok/s decode, 5.0 GB |
 | [`smollm3-3b-t4-ptx`](variants/smollm3-3b-t4-ptx/) | SmolLM3-3B | Tesla T4, PTX → SM75 SASS | **working** | 57.3 tok/s decode, 3.8 GB |
 | [`mistral-7b-t4-ptx`](variants/mistral-7b-t4-ptx/) | Mistral-7B-Instruct-v0.3 | Tesla T4, PTX → SM75 SASS | **working** | 27.9 tok/s decode, 8.6 GB |
+| [`muse-glimmer-1.5-30b-rtx3090-ptx`](variants/muse-glimmer-1.5-30b-rtx3090-ptx/) | Muse Glimmer 1.5 30B INT4 | RTX 3090, PTX → SM86 SASS | **stage 4** (MMA prefill + DFlash-2 spec) | 556–563 tok/s prefill (1024 tok); DFlash-2 150–285 tok/s decode (285 tok/s reasoning, 259 loop; 220 W cap) |
 
-More variants (other NVIDIA generations, other models) are planned.
+More variants (other NVIDIA generations, other models) are underway.
 See [`docs/ADDING_A_VARIANT.md`](docs/ADDING_A_VARIANT.md) if you want to add
 one.
 
@@ -47,6 +51,12 @@ Single Tesla T4 (SM75), Q8_0, greedy decode. Decode/prefill are tokens/sec.
 The 1.7B is the current sweet spot on a single T4: **~94 tok/s, 2.4 GB VRAM**.
 Its decode was improved from 87.7 to 94.2 tok/s with a fused residual-add +
 RMSNorm kernel, with no accuracy change.
+
+Muse Glimmer 1.5 30B INT4 on RTX 3090 (220 W power cap): **556 tok/s prefill**
+(1024 tokens), **150–285 tok/s decode** with DFlash-2 (up to ~330 tok/s on
+high-acceptance reasoning prompts; 34 tok/s batch-1 baseline). The 220 W cap
+is the limiter on decode round time — see
+[`benchmarks/muse-glimmer-1.5-30b-rtx3090-ptx-stage4.md`](benchmarks/muse-glimmer-1.5-30b-rtx3090-ptx-stage4.md).
 
 ## Quick start — Qwen3-0.6B on T4
 
@@ -183,6 +193,40 @@ First run builds the Q8 cache (~217 s cold, ~13 GB on disk); warm loads
 take ~33 s and peak GPU memory is 8593 MiB. See
 [`variants/mistral-7b-t4-ptx/README.md`](variants/mistral-7b-t4-ptx/README.md).
 
+## Quick start — Muse Glimmer 1.5 30B INT4 on RTX 3090
+
+Requirements: Linux, an NVIDIA RTX 3090 (SM86, 24 GB) or newer Ampere GPU,
+NVIDIA driver exposing `libcuda` (no CUDA toolkit or PyTorch needed), Python
+3.10+, ~16.2 GB for weights (allow ~35 GB with the Hugging Face download
+cache). VRAM use with DFlash at 8192 context is ~16.5 GB.
+
+```bash
+cd silicon-llm
+pip install -r variants/muse-glimmer-1.5-30b-rtx3090-ptx/requirements.txt
+
+# target INT4 text model (shards 1-3 of 4) + DFlash-2 assistant (~16.2 GB)
+variants/muse-glimmer-1.5-30b-rtx3090-ptx/scripts/download_model.sh
+
+cd variants/muse-glimmer-1.5-30b-rtx3090-ptx
+scripts/serve.sh        # port 8080; waits for /health; log /tmp/muse_server.log
+```
+
+Open `http://localhost:8080` through an SSH tunnel
+(`ssh -N -L 8080:127.0.0.1:8080 <user>@<gpu-host> -p <ssh-port>`), or run the
+CLI directly:
+
+```bash
+python3 run_muse.py --chat --prompt "What is the capital of France?" \
+    --reasoning-effort low --max-new 64 --dflash
+```
+
+Weights default to `/root/muse-int4` and `/root/muse-int4-assistant`
+(override with `MUSE_INT4_DIR` / `MUSE_ASSISTANT_DIR`). The variant
+[`README.md`](variants/muse-glimmer-1.5-30b-rtx3090-ptx/README.md) has the
+complete fresh-machine checklist (including CPU-only and GPU tests), and
+[`docs/ARCHITECTURE.md`](variants/muse-glimmer-1.5-30b-rtx3090-ptx/docs/ARCHITECTURE.md)
+documents the kernels.
+
 ## Repository layout
 
 ```
@@ -194,7 +238,8 @@ silicon-llm/
 │   ├── qwen3-8b-gguf-t4-ptx/  # Qwen3-8B Q8_0 GGUF
 │   ├── qwen3.5-4b-t4-ptx/     # Qwen3.5-4B text, hybrid DeltaNet + attention
 │   ├── smollm3-3b-t4-ptx/     # SmolLM3-3B, hybrid NoPE + RoPE attention
-│   └── mistral-7b-t4-ptx/     # Mistral-7B-Instruct, 32Q/8KV GQA, untied LM head
+│   ├── mistral-7b-t4-ptx/     # Mistral-7B-Instruct, 32Q/8KV GQA, untied LM head
+│   └── muse-glimmer-1.5-30b-rtx3090-ptx/  # Muse Glimmer 1.5 30B INT4, SM86 (stage 4)
 ├── benchmarks/                # per-variant benchmark notes
 ├── docs/                      # repo-wide contributor docs
 ├── scripts/                   # model download helpers
