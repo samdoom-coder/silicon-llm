@@ -301,13 +301,17 @@ and batch-1 (verified: rel diff 0.0) and speeding up long-context decode
 - Prefill 1024 tok: 110.2 tok/s (tb=8), 77.5 tok/s (tb=16).
 - `max_seq=32768` (linear KV for all 52 layers): 17.5 GiB VRAM used.
 
-## Remaining roadmap
+## Remaining roadmap (Stage 2 snapshot — superseded by Stage 3/4 notes below)
 
-- [ ] INT8 tensor-core GEMM prefill (`mma.sync.m16n8k32`), target 300+ tok/s
-- [ ] Flash-style split-context attention for very long prompts; INT4 global KV
-- [ ] DFlash-2 drafter / speculative decoding (needs multi-token verify; now
-      possible with the batched kernels)
-- [ ] Vision encoder (ViT-G/14) + HTTP server
+- [x] INT8 tensor-core GEMM prefill (`mma.sync.m16n8k32`), target 300+ tok/s
+      → Stage 3: 556 tok/s at 1024 tokens
+- [x] Flash-style split-context attention for very long prompts; INT4 global KV
+      → split-K attention added (8 splits/head); fp16/int8 KV still future work
+- [x] DFlash-2 drafter / speculative decoding → Stage 4 (block-16, 16-token verify)
+- [x] HTTP server → Stage 3/4 (`serve_muse.py`); vision encoder still out of scope
+
+See [`FUTURE_WORK.md`](FUTURE_WORK.md) for the Stage 5+ prioritized roadmap
+(long-context attention/KV cache, prefill, draft acceptance, serving).
 
 
 ---

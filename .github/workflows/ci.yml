@@ -184,7 +184,7 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install numpy tokenizers
-      - run: python -m py_compile int4_ptx.py kernels.py prefill_kernels.py dflash_kernels.py dflash.py muse_model.py run_muse.py serve_muse.py test_int4_gemv.py bench_int4_gemv.py test_kernels.py validate_stage1.py validate_stage2.py test_prefill_kernels.py test_mma_prefill.py test_splitk_attn.py validate_stage3.py test_dflash_kernels.py test_fused_target.py test_loader_offline.py validate_stage4.py
+      - run: python -m py_compile int4_ptx.py kernels.py prefill_kernels.py dflash_kernels.py dflash.py muse_model.py run_muse.py serve_muse.py test_int4_gemv.py bench_int4_gemv.py test_kernels.py validate_stage1.py validate_stage2.py test_prefill_kernels.py test_mma_prefill.py test_splitk_attn.py validate_stage3.py test_dflash_kernels.py test_fused_target.py test_loader_offline.py validate_stage4.py validate_longctx.py
       - run: python test_loader_offline.py
       - name: PTX inventory
         run: |

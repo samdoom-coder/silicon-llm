@@ -225,7 +225,10 @@ Weights default to `/root/muse-int4` and `/root/muse-int4-assistant`
 [`README.md`](variants/muse-glimmer-1.5-30b-rtx3090-ptx/README.md) has the
 complete fresh-machine checklist (including CPU-only and GPU tests), and
 [`docs/ARCHITECTURE.md`](variants/muse-glimmer-1.5-30b-rtx3090-ptx/docs/ARCHITECTURE.md)
-documents the kernels.
+documents the kernels, and
+[`docs/FUTURE_WORK.md`](variants/muse-glimmer-1.5-30b-rtx3090-ptx/docs/FUTURE_WORK.md)
+lists the prioritized next steps (long-context attention/KV cache, prefill,
+draft acceptance).
 
 ## Repository layout
 

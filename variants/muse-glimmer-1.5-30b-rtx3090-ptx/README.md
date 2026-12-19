@@ -717,3 +717,25 @@ python3 validate_stage4.py
 decode"; timings include `mode` (`dflash`/`suffix`/`batch1`), `rounds`,
 `acceptance`, and `emitted_per_round`. `run_muse.py --spec` remains the
 zero-model suffix drafter fallback.
+
+
+## Future work / next steps (Stage 5+)
+
+The prioritized roadmap (with expected gains, effort estimates, files to
+touch and acceptance checks) is in [`docs/FUTURE_WORK.md`](docs/FUTURE_WORK.md).
+Short version:
+
+1. **Long-context decode** (biggest win, ~8–12 h): shared-KV/flash-style
+   16-row verify attention + `draft_attn16` KV sharing, then fp16/int8 target
+   KV cache; target 716-token 78 → ~95–110 tok/s, 2422-token 63 → ~80–100+
+   tok/s on the 220 W card. `validate_longctx.py` is the before/after harness.
+2. **Prefill/TTFT**: double-buffered MMA / larger token tiles (556 → target
+   800–1200 tok/s).
+3. **Normal conversation** (+10–30% at 220 W): W4A8 vs W4A16 draft A/B,
+   multi-branch speculative drafting, hybrid suffix/n-gram fallback; 250 tok/s
+   on general chat needs ~350 W-class power (~1.4–1.6×).
+4. **Serving/cleanup**: streaming SSE, stop sequences, tool-call parsing,
+   metrics endpoint, stale debug/unused code cleanup.
+
+Baseline for long context: `python3 validate_longctx.py` (230/716/2422-token
+prompts, prints decode tok/s, acceptance, em/round, ms/round).
