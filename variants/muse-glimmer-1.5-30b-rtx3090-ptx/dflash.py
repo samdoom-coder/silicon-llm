@@ -181,7 +181,9 @@ class DFlash:
         self.d_split_scores = g.alloc(15 * 8 * 16 * 4)
         self.d_split_ids = g.alloc(15 * 8 * 16 * 4)
         self.d_part = g.alloc(3 * 16 * HIDDEN * 4)
-        self.use_a8 = True
+        # Default W4A8 draft linears; MUSE_DFLASH_A16=1 forces the exact
+        # W4A16 BF16 kernels from the assistant checkpoint spec.
+        self.use_a8 = os.environ.get("MUSE_DFLASH_A16", "") in ("", "0", "false", "False")
 
 
     # ------------------------------------------------------------- context

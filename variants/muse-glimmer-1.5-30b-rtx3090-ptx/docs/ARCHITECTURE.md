@@ -451,3 +451,19 @@ acceptance. Strata's reported 250-317 tok/s / ~25 ms round on one 3090 was
 measured with CUDA 13 at stock power (~350 W); energy per round is similar.
 To reach 250-300 tok/s consistently on this workload, raise the instance
 power limit or use a higher-TDP GPU / multi-GPU split.
+
+
+## Stage 4 operational entrypoints (fresh machine / no context)
+
+- `requirements.txt`: `numpy`, `tokenizers`, `huggingface_hub` (no torch, no
+  safetensors package — target shards and assistant are read by a raw numpy
+  safetensors parser; BF16 handled by uint16 -> uint32 shift).
+- `scripts/download_model.sh`: downloads target shards 1–3 of 4 (shard 4 is
+  vision-only) + tokenizer/config/index to `/root/muse-int4` and the DFlash-2
+  assistant to `/root/muse-int4-assistant` via `huggingface_hub.hf_hub_download`.
+- `scripts/serve.sh`: restarts `serve_muse.py` detached (`setsid nohup`,
+  log `/tmp/muse_server.log`), waits for `/health`, prints the tunnel command.
+- `test_loader_offline.py`: CPU-only synthetic-checkpoint test of the raw
+  safetensors reader and `Engine._load_weights` (packed/fp16/BF16/concatenation).
+- Runtime env vars: `MUSE_INT4_DIR`, `MUSE_ASSISTANT_DIR`,
+  `MUSE_DFLASH_A16=1` (force W4A16 draft linears), `MUSE_INT4_CUBIN`.
