@@ -184,7 +184,7 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install numpy safetensors tokenizers
-      - run: python -m py_compile int4_ptx.py kernels.py muse_model.py run_muse.py test_int4_gemv.py bench_int4_gemv.py test_kernels.py validate_stage1.py
+      - run: python -m py_compile int4_ptx.py kernels.py prefill_kernels.py muse_model.py run_muse.py test_int4_gemv.py bench_int4_gemv.py test_kernels.py validate_stage1.py validate_stage2.py test_prefill_kernels.py
       - name: PTX inventory
         run: |
           python - <<'PY'
@@ -199,5 +199,13 @@ jobs:
                  "argmax_softcap_part", "argmax_softcap_final", "q4gemv_gs256_pt", "q4gemv_gs256_v2"]
           miss2 = [k for k in ks2 if f".visible .entry {k}(" not in kernels.PTX_ALL]
           assert not miss2, miss2
-          print("Muse Glimmer 1.5 30B SM86 PTX entries OK:", len(ks) + len(ks2))
+          import prefill_kernels
+          ks3 = ["quant8_rows_perm", "rmsnorm_w_quant_rows", "embed_norm_rows",
+                 "qknorm_rows", "rope_rows", "kv_copy_rows", "attn_prefill",
+                 "attn_warp_prefill", "sigmoid_mul_strided", "silu_mul_split",
+                 "post_add_pre_rows", "post_norm_add_rows",
+                 "q4gemm_gs256_t8", "q4gemm_gs256_t16"]
+          miss3 = [k for k in ks3 if f".visible .entry {k}(" not in prefill_kernels.PTX_STAGE2]
+          assert not miss3, miss3
+          print("Muse Glimmer 1.5 30B SM86 PTX entries OK:", len(ks) + len(ks2) + len(ks3))
           PY

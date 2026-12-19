@@ -231,8 +231,9 @@ def main():
     greedy = args.temperature <= 0
 
     t0 = time.perf_counter()
-    for i, t in enumerate(ids):
-        eng.step(t, i)
+    eng.prefill(ids)
+    # last-token logits were produced by prefill; for sampling keep them from
+    # the GPU buffer, for greedy next_token_fast() can be called directly.
     pre_s = time.perf_counter() - t0
     print(f"prefill {len(ids)} tok in {pre_s:.2f}s ({len(ids)/pre_s:.1f} tok/s)", file=sys.stderr)
 
