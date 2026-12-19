@@ -253,7 +253,6 @@ class Engine:
         if getattr(self, "pf_tmax", 0) >= tmax:
             return
         g = self.g
-        self.pf_tmax = tmax
         sizes = {
             "pf_x": tmax * HIDDEN * 4,
             "pf_h": tmax * HIDDEN * 4,
@@ -274,6 +273,7 @@ class Engine:
             buf = g.alloc(nb)
             g.memset0(buf, nb)
             setattr(self, name, buf)
+        self.pf_tmax = tmax
 
     def _forward_batch(self, ids, pos0, mma=True, tb=8, tile_row=None, tmax=128):
         """Run tokens [ids] at absolute positions pos0..pos0+T-1 through the
@@ -428,7 +428,7 @@ class Engine:
 
     # ------------------------------------------------------ speculative decode
     def greedy_spec(self, tokens, max_new=64, pos0=0, draft_k=8, use_draft=True,
-                    verbose=False):
+                    verbose=False, stop_ids=(EOS_ID,)):
         """Greedy decoding with a zero-model suffix/n-gram drafter verified by
         `verify_batch` (batched MMA target pass, up to 32 tokens per round).
 
@@ -481,11 +481,12 @@ class Engine:
         draft_rounds = 0
         draft_tokens = 0
         draft_accepted = 0
+        stop_ids = tuple(int(x) for x in stop_ids)
         t_start = time.time()
         while len(out) < max_new:
             out.append(tok)
             hist_add(tok)
-            if len(out) >= max_new or tok == EOS_ID:
+            if len(out) >= max_new or tok in stop_ids:
                 break
             draft = []
             if skip_left > 0:
@@ -511,16 +512,20 @@ class Engine:
                     m += 1
                 corr = args[m]
                 take = min(m, max_new - len(out))
+                hit_stop = False
                 for d in draft[:take]:
                     out.append(d)
                     hist_add(d)
+                    if d in stop_ids:
+                        hit_stop = True
+                        break
                 draft_rounds += 1
                 draft_tokens += K
                 draft_accepted += m
                 rounds += 1
                 q_last = q_last + 1 + m
                 tok = corr
-                if len(out) >= max_new:
+                if len(out) >= max_new or hit_stop:
                     break
                 if m == 0:
                     zero_streak += 1
@@ -535,11 +540,16 @@ class Engine:
                 tok = self.next_token_fast()
                 rounds += 1
         dt = time.time() - t_start
+        self.last_spec_stats = dict(
+            seconds=dt, tokens=len(out), tok_s=len(out) / max(dt, 1e-9),
+            rounds=rounds, draft_rounds=draft_rounds,
+            draft_tokens=draft_tokens, accepted=draft_accepted,
+            acceptance=(draft_accepted / draft_tokens) if draft_tokens else 0.0)
         if verbose:
-            acc = (draft_accepted / draft_tokens) if draft_tokens else 0.0
-            print(f"decode {len(out)} tok in {dt:.2f}s ({len(out)/max(dt,1e-9):.1f} tok/s) | "
-                  f"rounds={rounds} draft_rounds={draft_rounds} "
-                  f"draft_tokens={draft_tokens} accepted={draft_accepted} acc={acc:.2f}",
+            st = self.last_spec_stats
+            print(f"decode {st['tokens']} tok in {st['seconds']:.2f}s ({st['tok_s']:.1f} tok/s) | "
+                  f"rounds={st['rounds']} draft_rounds={st['draft_rounds']} "
+                  f"draft_tokens={st['draft_tokens']} accepted={st['accepted']} acc={st['acceptance']:.2f}",
                   flush=True)
         return out
 
