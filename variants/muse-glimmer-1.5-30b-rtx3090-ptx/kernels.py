@@ -1770,3 +1770,26 @@ class MuseGPU(GPU):
                                            ctypes.c_float(scale),
                                            ctypes.c_uint32(1 if local else 0),
                                            ctypes.c_uint32(win)], 1, 32, 32)
+
+    def quant8_rows(self, X, XQ, XS, XSC, T, K):
+        self.launch("quant8_rows", [X, XQ, XS, XSC, ctypes.c_uint32(T),
+                                    ctypes.c_uint32(K)], T, 256)
+
+    def q4gemm_mma(self, W, S, O, XQ, XS, XSC, Y, M, K, Tpad):
+        self.launch2("q4gemm_mma", [W, S, O, XQ, XS, XSC, Y,
+                                    ctypes.c_uint32(M), ctypes.c_uint32(K)],
+                     (M + 31) // 32, Tpad // 16, 128)
+
+    def q4gemm_mma32(self, W, S, O, XQ, XS, XSC, Y, M, K, Tpad):
+        self.launch2("q4gemm_mma32", [W, S, O, XQ, XS, XSC, Y,
+                                      ctypes.c_uint32(M), ctypes.c_uint32(K)],
+                     (M + 31) // 32, Tpad // 32, 128)
+
+    def rmsnorm_w_rows(self, X, W, Y, T, N, eps):
+        self.launch("rmsnorm_w_rows", [X, W, Y, ctypes.c_uint32(T), ctypes.c_uint32(N),
+                                       ctypes.c_float(eps)], T, 256)
+
+    def argmax_softcap_rows(self, Logits, Out, T, M, mult, cap):
+        self.launch("argmax_softcap_rows", [Logits, Out, ctypes.c_uint32(T),
+                                            ctypes.c_uint32(M), ctypes.c_float(mult),
+                                            ctypes.c_float(cap)], T, 256)

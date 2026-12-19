@@ -308,3 +308,66 @@ and batch-1 (verified: rel diff 0.0) and speeding up long-context decode
 - [ ] DFlash-2 drafter / speculative decoding (needs multi-token verify; now
       possible with the batched kernels)
 - [ ] Vision encoder (ViT-G/14) + HTTP server
+
+
+---
+
+# Stage 3 — tensor-core prefill + speculative verify notes
+
+## MMA fragment layout (validated against NumPy, exact)
+
+`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` with lane `l`,
+`g = l >> 2`, `t = l & 3`:
+- A (16 tokens × 32 k, row-major int8): `a0` row g cols 4t..4t+3; `a1` row g+8
+  cols 4t..; `a2` row g cols 16+4t..; `a3` row g+8 cols 16+4t..
+- B (32 k × 8 cols, col-major int8 = 8 weight rows of 32 codes): `b0` outcol g,
+  k 4t..4t+3; `b1` outcol g, k 16+4t..
+- C (16×8 int32): `c0,c1` row g cols 2t,2t+1; `c2,c3` row g+8 cols 2t,2t+1.
+Nibble unpack of 4 codes from a packed u16 `w`: `lo = w & 0x0F0F`, `hi =
+(w >> 4) & 0x0F0F`, `prmt(lo, hi, 0x5140)` → four int8 codes in one u32.
+
+## `q4gemm_mma32` tiling
+
+- Grid `(ceil(M/32), Tpad/32)`, block 128 (4 warps). Block tile = 32 tokens ×
+  32 output cols.
+- Shared per 256-group: A 32 rows × 256 B at stride **272 B** (16-byte aligned;
+  bank shift 4 per row → 8 rows × 4 t-lanes map to 32 distinct banks), packed B
+  32 cols × 128 B at stride **144 B**. Copies are 512 + 256 16-byte vector
+  loads per block (128 threads × 4 + × 2).
+- Each warp owns out cols `n0 = blockIdx.x*32 + warp*8` and computes both
+  16-token halves: 4 mma per two k-steps? per k-step: 8 A shared u32 loads,
+  2 B shared u16 loads + 2 unpacks, 2 mma (two token tiles sharing B).
+- Group epilogue: C int32 → fp32; `acc += dot*scale + (scale*offset)*xsum`
+  using per-lane col scales/offsets and row xsums; fp32 acc over 4 rows/lane.
+- 72 regs, 12.5 KB smem, no spills. 1.16 ms for 39936×6656×128 (8.2× dp4a,
+  6.4 ms → matches cuBLAS BF16 at 1.17 ms; raw mma peak measured 122.5 TMAC/s).
+
+## Verify and suffix drafter
+
+- `Engine._forward_batch(ids, pos0, mma)` extracted from `_prefill_chunk`;
+  `verify_batch` tails it with `rmsnorm_w_rows` + `quant8_rows` (canonical
+  layout) + `q4gemm_mma32(lm_head)` into a 32×202048 fp32 logits buffer and
+  `argmax_softcap_rows` (one 256-thread block per row, 20 µs-class).
+- `greedy_spec`: maintains KV validity through `q_last`; each round verifies
+  `[tok] + draft` at `q_last+1`, accepts the matching prefix `m`, emits
+  `tok + draft[:m] + correction`, sets `q_last += 1+m`. Suffix drafter uses
+  latest-position tables for 2/3/4-gram contexts (history incl. prompt);
+  after two consecutive zero-accept rounds it skips drafting for 8 tokens
+  (batch-1 path). `verify_batch` writes KV for the whole block; rejected slots
+  are simply overwritten next round.
+- Round cost measured ~40–50 ms at short context for Tpad=32 (52 MMA layers
+  ~26 ms, attention ~2 ms, row kernels/launch overhead the rest) — trimming the
+  duplicated `rmsnorm_w_quant_rows`+`quant8_rows` pair and fusing tails is the
+  next easy win before the DFlash-2 drafter port.
+
+## Next: DFlash-2 assistant (Stage 3b)
+
+Checkpoint `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant`: 5-layer W4A16
+(Qwen3-style INT4 gs=256, BF16 activations) 2.8B drafter, hidden 6656, 32Q/8KV,
+sliding window 2048, block_size 16, mask token 201818, taps at target layers
+[1,13,25,37,49], conv kernel 2 / groups 16, selector rank 256 top_k 16,
+1.75 GB safetensors. Needs: 5-layer forward (reuse q4gemv/MMA, BF16 path or
+dequant to fp32), conv/feature projection, candidate selector, tap gathering
+from target layer outputs (pf hidden states at 5 layers), block-16 masked
+drafting, and mapping its sampled block into `verify_batch`. Target ~7–8
+accepted tokens per ~30–40 ms round → 200–300 tok/s.

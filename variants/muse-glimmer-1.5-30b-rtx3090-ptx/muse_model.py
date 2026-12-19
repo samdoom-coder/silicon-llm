@@ -267,17 +267,21 @@ class Engine:
             "pf_xs": tmax * (INTER // 256) * 4,
             "pf_xsc": tmax * 4,
             "pf_tok": tmax * 4,
+            "vf_logits": 32 * VOCAB * 4,
+            "vf_out": 32 * 4,
         }
         for name, nb in sizes.items():
             buf = g.alloc(nb)
             g.memset0(buf, nb)
             setattr(self, name, buf)
 
-    def _prefill_chunk(self, ids, pos0, tb=8, tmax=128):
-        """Process one chunk of <= tmax tokens with the batched kernels."""
+    def _forward_batch(self, ids, pos0, mma=True, tb=8, tile_row=None, tmax=128):
+        """Run tokens [ids] at absolute positions pos0..pos0+T-1 through the
+        batched kernels; leaves hidden states in self.pf_x [Tpad, HIDDEN]."""
         g = self.g
         T = min(len(ids), tmax)
-        Tpad = ((T + tb - 1) // tb) * tb
+        tile = tile_row if tile_row else (32 if mma else tb)
+        Tpad = ((T + tile - 1) // tile) * tile
         arr = np.zeros(Tpad, dtype=np.uint32)
         arr[:T] = ids[:T]
         g.h2d(self.pf_tok, arr)
@@ -292,8 +296,13 @@ class Engine:
                           self.pf_tok, x, Tpad, HIDDEN, RMS_EPS)
         for L in self.layers:
             g.rmsnorm_w_quant_rows(x, L.in_norm, h, xq2, xs, xsc, Tpad, HIDDEN, RMS_EPS)
-            g.q4gemm(L.qkvg[0], L.qkvg[1], L.qkvg[2], xq2, xs, xsc, qkvg,
-                     QKVG_DIM, HIDDEN, Tpad, tb=tb)
+            if mma:
+                g.quant8_rows(h, xq2, xs, xsc, Tpad, HIDDEN)
+                g.q4gemm_mma32(L.qkvg[0], L.qkvg[1], L.qkvg[2], xq2, xs, xsc, qkvg,
+                               QKVG_DIM, HIDDEN, Tpad)
+            else:
+                g.q4gemm(L.qkvg[0], L.qkvg[1], L.qkvg[2], xq2, xs, xsc, qkvg,
+                         QKVG_DIM, HIDDEN, Tpad, tb=tb)
             g.qknorm_rows(qp, kp, N_Q, HEAD_DIM, QKVG_DIM, QK_SCALE_FACTOR,
                           RMS_EPS, Tpad)
             if L.local:
@@ -305,31 +314,72 @@ class Engine:
                                 ATTN_SCALE, L.local, SLIDING_WINDOW)
             g.sigmoid_mul_strided(self.pf_attn, gp, self.pf_gated,
                                   Q_DIM, Tpad, QKVG_DIM)
-            g.quant8_rows_perm(self.pf_gated, xq2, xs, xsc, Tpad, Q_DIM)
-            g.q4gemm(L.o[0], L.o[1], L.o[2], xq2, xs, xsc, self.pf_o,
-                     HIDDEN, Q_DIM, Tpad, tb=tb)
+            if mma:
+                g.quant8_rows(self.pf_gated, xq2, xs, xsc, Tpad, Q_DIM)
+                g.q4gemm_mma32(L.o[0], L.o[1], L.o[2], xq2, xs, xsc, self.pf_o,
+                               HIDDEN, Q_DIM, Tpad)
+            else:
+                g.quant8_rows_perm(self.pf_gated, xq2, xs, xsc, Tpad, Q_DIM)
+                g.q4gemm(L.o[0], L.o[1], L.o[2], xq2, xs, xsc, self.pf_o,
+                         HIDDEN, Q_DIM, Tpad, tb=tb)
             g.post_add_pre_rows(self.pf_o, L.post_attn_norm, x, L.pre_ffn_norm, h,
                                 Tpad, HIDDEN, POST_EPS, RMS_EPS)
-            g.quant8_rows_perm(h, xq2, xs, xsc, Tpad, HIDDEN)
-            g.q4gemm(L.mlpg[0], L.mlpg[1], L.mlpg[2], xq2, xs, xsc, self.pf_gu,
-                     GU_DIM, HIDDEN, Tpad, tb=tb)
+            if mma:
+                g.quant8_rows(h, xq2, xs, xsc, Tpad, HIDDEN)
+                g.q4gemm_mma32(L.mlpg[0], L.mlpg[1], L.mlpg[2], xq2, xs, xsc,
+                               self.pf_gu, GU_DIM, HIDDEN, Tpad)
+            else:
+                g.quant8_rows_perm(h, xq2, xs, xsc, Tpad, HIDDEN)
+                g.q4gemm(L.mlpg[0], L.mlpg[1], L.mlpg[2], xq2, xs, xsc, self.pf_gu,
+                         GU_DIM, HIDDEN, Tpad, tb=tb)
             g.silu_mul_split(self.pf_gu, self.pf_mlp, INTER, Tpad, GU_DIM)
-            g.quant8_rows_perm(self.pf_mlp, xq2, xs, xsc, Tpad, INTER)
-            g.q4gemm(L.mlp_down[0], L.mlp_down[1], L.mlp_down[2], xq2, xs, xsc,
-                     self.pf_o, HIDDEN, INTER, Tpad, tb=tb)
+            if mma:
+                g.quant8_rows(self.pf_mlp, xq2, xs, xsc, Tpad, INTER)
+                g.q4gemm_mma32(L.mlp_down[0], L.mlp_down[1], L.mlp_down[2], xq2, xs, xsc,
+                               self.pf_o, HIDDEN, INTER, Tpad)
+            else:
+                g.quant8_rows_perm(self.pf_mlp, xq2, xs, xsc, Tpad, INTER)
+                g.q4gemm(L.mlp_down[0], L.mlp_down[1], L.mlp_down[2], xq2, xs, xsc,
+                         self.pf_o, HIDDEN, INTER, Tpad, tb=tb)
             g.post_norm_add_rows(self.pf_o, L.post_ffn_norm, x, Tpad, HIDDEN, POST_EPS)
         g.sync()
+        return T, Tpad
 
-        # final norm + lm_head for the last real token of the chunk
+    def _prefill_chunk(self, ids, pos0, tb=8, tmax=128, mma=True):
+        """Process one chunk of <= tmax tokens; leaves logits for the last token."""
+        T, Tpad = self._forward_batch(ids, pos0, mma=mma, tb=tb, tmax=tmax)
+        g = self.g
         last = T - 1
-        g.rmsnorm_w(ptr_add(x, last * HIDDEN * 4), self.final_norm, self.h,
+        g.rmsnorm_w(ptr_add(self.pf_x, last * HIDDEN * 4), self.final_norm, self.h,
                     HIDDEN, RMS_EPS)
         g.quant8(self.h, self.xq, self.xs, self.xsc, HIDDEN)
         g.q4gemv_v2(self.lm[0], self.lm[1], self.lm[2], self.xq, self.xs,
                     self.logits, VOCAB, HIDDEN, self.xsc)
         g.sync()
 
-    def prefill(self, tokens, pos0=0, chunk=128, tb=8, verbose=False):
+    def verify_batch(self, tokens, pos0, reverse=False):
+        """Batched target verification: feed `tokens` (<= 32) at pos0.. and
+        return the greedy next-token id for each position (logits at pos0+i
+        predict the token at pos0+i+1). The KV cache is written for all T
+        input tokens; the caller treats only the accepted prefix as valid."""
+        tokens = [int(t) for t in tokens]
+        if not (1 <= len(tokens) <= 32):
+            raise ValueError("verify_batch supports 1..32 tokens")
+        self._alloc_prefill(32)
+        g = self.g
+        T, Tpad = self._forward_batch(tokens, pos0, mma=True, tile_row=32, tmax=32)
+        g.rmsnorm_w_rows(self.pf_x, self.final_norm, self.pf_h, Tpad, HIDDEN, RMS_EPS)
+        g.quant8_rows(self.pf_h, self.pf_xq2, self.pf_xs, self.pf_xsc, Tpad, HIDDEN)
+        g.q4gemm_mma32(self.lm[0], self.lm[1], self.lm[2], self.pf_xq2, self.pf_xs,
+                       self.pf_xsc, self.vf_logits, VOCAB, HIDDEN, Tpad)
+        g.argmax_softcap_rows(self.vf_logits, self.vf_out, Tpad, VOCAB,
+                              OUTPUT_MULTIPLIER, FINAL_LOGIT_SOFTCAP)
+        g.sync()
+        out = np.empty(Tpad, dtype=np.int32)
+        g.d2h(self.vf_out, out)
+        return [int(x) for x in out[:T]]
+
+    def prefill(self, tokens, pos0=0, chunk=128, tb=8, mma=True, verbose=False):
         """Batched prefill of `tokens` starting at absolute position pos0.
 
         Fills the KV cache and leaves the logits for the last token in
@@ -340,13 +390,14 @@ class Engine:
             raise ValueError("empty prefill")
         if pos0 + len(tokens) > self.max_seq:
             raise ValueError("prefill exceeds max_seq")
+        tile = 32 if mma else tb
         # capacity must cover chunk rows padded up to the GEMM token tile
-        self._alloc_prefill(((chunk + tb - 1) // tb) * tb)
+        self._alloc_prefill(max(32, ((chunk + tile - 1) // tile) * tile))
         t0 = time.time()
         done = 0
         while done < len(tokens):
             n = min(chunk, len(tokens) - done)
-            self._prefill_chunk(tokens[done:done + n], pos0 + done, tb=tb)
+            self._prefill_chunk(tokens[done:done + n], pos0 + done, tb=tb, mma=mma)
             done += n
             if verbose:
                 print(f"  prefill {done}/{len(tokens)} tok ({done/(time.time()-t0):.1f} tok/s)",
@@ -374,6 +425,123 @@ class Engine:
         out = np.empty(1, dtype=np.int32)
         g.d2h(self.argmax_out, out)
         return int(out[0])
+
+    # ------------------------------------------------------ speculative decode
+    def greedy_spec(self, tokens, max_new=64, pos0=0, draft_k=8, use_draft=True,
+                    verbose=False):
+        """Greedy decoding with a zero-model suffix/n-gram drafter verified by
+        `verify_batch` (batched MMA target pass, up to 32 tokens per round).
+
+        The drafter looks up the longest matching suffix (2-4 tokens) in the
+        history and proposes up to draft_k following tokens. Every round costs
+        one batched forward of [tok] + draft; accepted drafts advance the KV
+        cache directly, the first mismatch is corrected from the target logits.
+        If drafting yields zero accepted tokens repeatedly, it backs off to the
+        batch-1 decode path for a few tokens (no loss, avoids wasted passes).
+        """
+        tokens = [int(t) for t in tokens]
+        if pos0 + len(tokens) > self.max_seq:
+            raise ValueError("prompt exceeds max_seq")
+        self.prefill(tokens, pos0=pos0, mma=True)
+        q_last = pos0 + len(tokens) - 1
+
+        history = []
+        ng = {n: {} for n in (4, 3, 2)}
+
+        def hist_add(t):
+            history.append(t)
+            L = len(history)
+            for n in (4, 3, 2):
+                if L > n:
+                    key = tuple(history[L - 1 - n:L - 1])
+                    ng[n][key] = L - 1
+
+        for t in tokens:
+            hist_add(int(t))
+
+        def propose(K):
+            if not use_draft or K <= 0:
+                return []
+            L = len(history)
+            for n in (4, 3, 2):
+                if L < n:
+                    continue
+                idx = ng[n].get(tuple(history[L - n:L]))
+                if idx is not None and idx < L:
+                    draft = history[idx:min(L, idx + K)]
+                    if draft:
+                        return list(draft)
+            return []
+
+        tok = self.next_token_fast()
+        out = []
+        zero_streak = 0
+        skip_left = 0
+        rounds = 0
+        draft_rounds = 0
+        draft_tokens = 0
+        draft_accepted = 0
+        t_start = time.time()
+        while len(out) < max_new:
+            out.append(tok)
+            hist_add(tok)
+            if len(out) >= max_new or tok == EOS_ID:
+                break
+            draft = []
+            if skip_left > 0:
+                skip_left -= 1
+            else:
+                draft = propose(draft_k)
+                if draft:
+                    max_k = min(len(draft), 30)
+                    draft = draft[:max_k]
+                    # capacity guard
+                    room = self.max_seq - (q_last + 1 + len(draft) + 1)
+                    if room < 0:
+                        draft = []
+            if draft:
+                verify_toks = [tok] + draft
+                if q_last + 1 + len(verify_toks) > self.max_seq:
+                    draft = []
+            if draft:
+                args = self.verify_batch(verify_toks, q_last + 1)
+                K = len(draft)
+                m = 0
+                while m < K and args[m] == draft[m]:
+                    m += 1
+                corr = args[m]
+                take = min(m, max_new - len(out))
+                for d in draft[:take]:
+                    out.append(d)
+                    hist_add(d)
+                draft_rounds += 1
+                draft_tokens += K
+                draft_accepted += m
+                rounds += 1
+                q_last = q_last + 1 + m
+                tok = corr
+                if len(out) >= max_new:
+                    break
+                if m == 0:
+                    zero_streak += 1
+                    if zero_streak >= 2:
+                        skip_left = 8
+                        zero_streak = 0
+                else:
+                    zero_streak = 0
+            else:
+                self.step(tok, q_last + 1)
+                q_last += 1
+                tok = self.next_token_fast()
+                rounds += 1
+        dt = time.time() - t_start
+        if verbose:
+            acc = (draft_accepted / draft_tokens) if draft_tokens else 0.0
+            print(f"decode {len(out)} tok in {dt:.2f}s ({len(out)/max(dt,1e-9):.1f} tok/s) | "
+                  f"rounds={rounds} draft_rounds={draft_rounds} "
+                  f"draft_tokens={draft_tokens} accepted={draft_accepted} acc={acc:.2f}",
+                  flush=True)
+        return out
 
     def greedy(self, tokens, max_new=32, pos0=0, verbose=False):
         """Prefill tokens then greedily decode max_new tokens. Returns list[int]."""
