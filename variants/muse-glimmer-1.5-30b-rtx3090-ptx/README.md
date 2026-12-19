@@ -9,7 +9,7 @@ inference across GPUs and CPUs.
 ![status](https://img.shields.io/badge/status-stage%200%20(GEMV%20kernel)-yellow)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
-**Stages 0–2.** Hand-written PTX kernels for the canonical
+**Stages 0–3.** Hand-written PTX kernels for the canonical
 **fractional_q4 / INT8 activation** weight layout of
 [`meta-models/Muse-Glimmer-1.5-30B-INT4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4),
 with a NumPy reference test harness and a bandwidth benchmark over the real
@@ -31,9 +31,18 @@ linear-module shapes of the 30B model.
   **110 tok/s** (tb=8) vs 33–36 tok/s token-by-token (**3.2×**), and prefill
   logits are bit-identical to the batch-1 path (rel diff 0.0). Decode stays
   ~33–34 tok/s.
-* **Not yet:** INT8 tensor-core (`mma`) GEMM for prefill, vision encoder
-  (Stage 4), DFlash drafter / speculative decoding, HTTP server, tool-call
-  parsing beyond the text template.
+* **Stage 3** — **INT8 tensor-core prefill + speculative verify**: hand-written
+  `mma.m16n8k32` GEMM kernels (`q4gemm_mma`, tiled shared-memory
+  `q4gemm_mma32`) with on-the-fly nibble→int8 unpack and canonical INT8
+  activations. 1024-token prefill jumps from 110 → **563 tok/s** (622–642 tok/s
+  on 64–128-token prompts), short 13-token prompt 40.6 ms. A `verify_batch`
+  path (all-position logits + per-row GPU argmax) plus a zero-model
+  suffix/n-gram drafter with adaptive fallback adds **129–149 tok/s** decode on
+  repetitive/loop text (3.8–4.4×, 100% draft acceptance) and **47 tok/s** on
+  code; open-ended prose falls back to the 33 tok/s batch-1 path.
+* **Not yet:** DFlash-2 assistant drafter port (the path to 250–300 tok/s on
+  general prompts), vision encoder (Stage 4), HTTP server, tool-call parsing
+  beyond the text template.
 
 ## Results (single RTX 3090, driver 535.309.01, CUDA 12.2, 220 W cap)
 
@@ -326,3 +335,79 @@ python3 test_prefill_kernels.py                            # kernel unit tests
 * Speculative decoding (DFlash-2 drafter) is still the big end-to-end decode
   lever; the batched GEMM here is also the prerequisite for multi-token
   verification passes.
+
+
+---
+
+# Stage 3 — INT8 tensor-core prefill & speculative verify
+
+## Tensor-core GEMM kernels
+
+Both use `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` with the exact
+fragment maps validated against NumPy (`a0..a3`: rows g/g+8, cols 4t / 16+4t;
+`b0,b1`: outcol g, k 4t / 16+4t; `c0..c3`: rows g/g+8, cols 2t/2t+1). INT4
+weight nibbles are unpacked in registers (`and 0x0F0F` + `shr 4` + `prmt
+0x5140`); the per-256-group offset term uses the precomputed `xsum` vector.
+Activations use the canonical row-major per-token INT8 layout (`quant8_rows`).
+
+| Kernel | Design | 39936×6656×128 |
+|---|---|---:|
+| `q4gemm_gs256_t8` (Stage 2, dp4a) | warp per row × 8-token tile | 9.47 ms |
+| `q4gemm_mma` | direct global loads, 16-token tile/warp | 5.11 ms |
+| **`q4gemm_mma32`** | 128-thread block = 32 tokens × 32 cols; A tile (32×256 int8, 8 KB, stride 272 B) + packed B tile (32×128 B, 4 KB, stride 144 B) staged in shared via 16-byte vector loads; each warp computes 2 token-tiles × 8 cols (2 mma per k-step, **B unpacked once and reused for both token tiles**) | **1.16 ms** (8.2× dp4a; cuBLAS BF16 reference 1.17 ms) |
+
+`q4gemm_mma`/`mma32` rel. error vs float64 reference: 6e-8…3e-7. The shared
+strides (272 = 16×17, 144 = 16×9) keep 16-byte alignment for vector copies
+and give conflict-free bank mapping in the compute loop.
+
+## Prefill results (RTX 3090, 220 W cap)
+
+| Workload | Stage 2 (dp4a) | Stage 3 (MMA) |
+|---|---:|---:|
+| 1024-token prompt | 110.2 tok/s | **563.5 tok/s** (5.1×) |
+| 128 tokens | ~630 tok/s (dp4a best case? actually 203 ms total incl. tail) | **205.5 ms = 623 tok/s** |
+| 64 tokens | — | 99.7 ms = 642 tok/s |
+| 32 tokens (verify pass size) | — | 54.3 ms |
+| 13-token prompt | 159 ms | **40.6 ms** (320 tok/s) |
+
+The 32-token verify pass costs ~54 ms including attention, norms, lm_head for
+all rows and launch overhead (the 52-layer GEMMs alone are ~26 ms; 13.67 GB of
+weights / ~600 GB/s = ~23 ms DRAM floor).
+
+## Speculative verify + suffix/n-gram drafter
+
+`Engine.verify_batch(tokens, pos0)` runs `[tok] + draft` (≤32 tokens) through
+the batched MMA path and computes greedy next-token ids for **every** position
+(`rmsnorm_w_rows` + `quant8_rows` + `q4gemm_mma32` lm_head +
+`argmax_softcap_rows`), writing KV for the whole block. `Engine.greedy_spec()`
+implements classic greedy speculative decoding with a zero-model suffix
+drafter (2–4-gram history lookup, up to 8 draft tokens per round, first
+mismatch corrected from target verify logits, adaptive back-off to the
+batch-1 path after repeated zero acceptance).
+
+| Prompt (96/64 tok greedy) | batch-1 baseline | suffix-draft spec | Speedup | identical |
+|---|---:|---:|---:|---|
+| `Q: What is 17 * 23?
+A: ` (loop) | 33.9 tok/s | **128.9 tok/s** (96 tok verbose run: 137–149 tok/s, 88/88 drafts accepted) | **3.8–4.4×** | yes |
+| `def fibonacci(n): ...` (code) | 33.4 tok/s | 47.0 tok/s | 1.41× | near-tie only |
+| `The capital of France is` (varied loop) | 33.7 tok/s | 38.8 tok/s | 1.15× | yes |
+| `In a quiet village by the sea, ...` (prose) | 33.6 tok/s | 32.6 tok/s | 0.97× (falls back) | yes |
+
+The verify pass cost (~40–50 ms/round at short context) means a drafter must
+accept ≥ ~2 tokens/round to beat batch-1 decode. Suffix drafting only achieves
+that on repetitive/code/structured text; **general 250–300 tok/s needs the
+DFlash-2 assistant** (block-16 draft, ~7–8 accepted/round in the reference
+branch) plugged into this verify path — the next Stage 3b task, together with
+trimming the verify round from ~50 ms toward the ~28–35 ms GEMM+attention
+floor.
+
+## Files added (Stage 3)
+
+- `prefill_kernels.py`: `quant8_rows`, `q4gemm_mma`, `q4gemm_mma32`,
+  `rmsnorm_w_rows`, `argmax_softcap_rows`
+- `kernels.py`: host wrappers (`q4gemm_mma*`, `rmsnorm_w_rows`,
+  `argmax_softcap_rows`, `quant8_rows`)
+- `muse_model.py`: `mma=True` prefill path (default), `_forward_batch`,
+  `verify_batch`, `greedy_spec` (suffix drafter)
+- `test_mma_prefill.py`, `validate_stage3.py`
+- `benchmarks/muse-glimmer-1.5-30b-rtx3090-ptx-stage3.md`
